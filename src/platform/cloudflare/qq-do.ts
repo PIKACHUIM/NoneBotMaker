@@ -115,6 +115,9 @@ export async function ensureQQGatewaySessions(bindings: RuntimeBindings): Promis
   if (sessionSync) return sessionSync;
   sessionSync = (method === 'websocket' ? startConfiguredAccounts(bindings) : stopConfiguredAccounts(bindings))
     .catch(async (error: unknown) => {
+      // 失败也要打上节流时间戳，避免消费上限期间每次请求都去撞 DO。
+      lastSessionSyncMode = method;
+      lastSessionSyncAt = Date.now();
       // 失败时每 5 分钟最多记一条，避免消费上限期间刷 D1。
       if (Date.now() - lastSyncErrorAt > 5 * 60_000) {
         lastSyncErrorAt = Date.now();

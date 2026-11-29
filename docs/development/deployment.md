@@ -39,6 +39,17 @@ npx wrangler deploy --config wrangler.jsonc
 
 默认 `API_METHOD=webhook`。要使用 Cloudflare Gateway，需配置 `QQ_GATEWAY_SESSIONS` Durable Object binding、SQLite class migration，并评估 WebSocket 常驻连接的计费与配额。更多配置字段以目标 Cloudflare 帐户实际支持的 Wrangler schema 为准。
 
+### Durable Object 时长与消费上限
+
+出站 WebSocket 不能休眠，所以每条常驻连接都会让一个 128MB 的 DO 实例全天计费。按 730 小时/月折算：**1 个常驻实例约 336,000 GB-s/月**，付费计划的包含额度是 400,000 GB-s/月，超出后按整百万 GB-s 向上取整收取 $12.50/百万 GB-s —— 也就是说 2 个和 3 个常驻实例同样会跳到 1,000,000 GB-s（$12.50），只有压到 1 个才落在免费额度内。
+
+因此：
+
+- QQ 网关已合并为**单个共享实例**（`QQ_GATEWAY_OBJECT_NAME = 'qq-gateway'`），不再按账号创建。
+- 建议把 Durable Objects 的消费上限设为 **350,000 GB-s**（控制台 → Workers & Pages → Limits → Durable Objects）。设为 300K 会让单个常驻实例刚好吃满上限而中断。
+- 上限被打满后，所有 DO 操作都会失败并返回 `Exceeded the account's spending cap for Durable Objects.`，此时 QQ 收消息、入队和上下文读写全部停摆。
+- 需要把额度压到接近 0 时用 `API_METHOD=webhook`：DO 只在处理消息的毫秒级时间片内计费。
+
 ## EdgeOne
 
 构建函数包：
