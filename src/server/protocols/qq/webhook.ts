@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import type { RuntimeBindings } from '../../../shared/types';
-import type { QQAccountContext, QQGroupMessage } from './types';
+import { QQ_GATEWAY_OBJECT_NAME, type QQAccountContext, type QQGroupMessage } from './types';
 import { normalizeQQGroupMessage } from './message';
 import { signWebhookChallenge, verifyWebhookSignature } from './signature';
 
@@ -111,7 +111,7 @@ export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
           get(id: unknown): { fetch(request: Request): Promise<Response> };
         } | undefined;
         if (!namespace) return context.json({ error: 'queue_unavailable' }, 503);
-        const response = await namespace.get(namespace.idFromName(account.account.id)).fetch(new Request('https://qq-gateway.internal/enqueue', {
+        const response = await namespace.get(namespace.idFromName(QQ_GATEWAY_OBJECT_NAME)).fetch(new Request('https://qq-gateway.internal/enqueue', {
           method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ accountId: account.account.id, message }),
           signal: AbortSignal.timeout(5_000),

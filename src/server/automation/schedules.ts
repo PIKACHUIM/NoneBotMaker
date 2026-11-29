@@ -4,6 +4,7 @@ import { nextCronOccurrence } from '../../shared/schedules';
 import { renderScheduleText } from '../../shared/commands';
 import type { ChatAccountContext, ChatPlatformMessage } from '../protocols/types';
 import { resolveChatAccountById } from '../protocols/accounts';
+import { QQ_GATEWAY_OBJECT_NAME } from '../protocols/qq/types';
 import { sendChatMedia, sendChatText, sendProactiveChatText } from '../protocols/sender';
 import { createPersistentChatbotStores, createStoredChatbotHandler } from '../plugins/chatbot/runtime';
 import { createRepository, type StoredRecord } from '../storage/repository';
@@ -57,7 +58,7 @@ async function enqueueMessage(bindings: RuntimeBindings, account: ChatAccountCon
   const namespace = account.protocol === 'qq' ? bindings.QQ_GATEWAY_SESSIONS as QQGatewayNamespaceLike | undefined : undefined;
   if (namespace) {
     if (typeof namespace.idFromName !== 'function' || typeof namespace.get !== 'function') throw new Error('QQ_GATEWAY_SESSIONS 绑定无效。');
-    const stub = namespace.get(namespace.idFromName(account.account.id));
+    const stub = namespace.get(namespace.idFromName(QQ_GATEWAY_OBJECT_NAME));
     const response = await stub.fetch(new Request('https://qq-gateway.internal/enqueue', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },

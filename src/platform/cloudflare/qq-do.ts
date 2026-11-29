@@ -16,7 +16,7 @@ import { decryptSecrets } from '../../server/storage/secrets';
 import { getQQAccessToken, replyToQQGroup, sendQQMedia } from '../../server/protocols/qq/api';
 import { resolveQQAccountById } from '../../server/protocols/qq/accounts';
 import { normalizeQQGroupMessage } from '../../server/protocols/qq/message';
-import type { QQAccountContext, QQGroupMessage } from '../../server/protocols/qq/types';
+import { QQ_GATEWAY_OBJECT_NAME, type QQAccountContext, type QQGroupMessage } from '../../server/protocols/qq/types';
 
 const GATEWAY_ENDPOINT = 'https://api.bot.qq.com/gateway/bot';
 const RECONNECT_BASE_MS = 1_000;
@@ -65,6 +65,21 @@ interface QQGatewayPacket {
 interface QQGatewaySession {
   sessionId: string;
   sequence: number | null;
+}
+
+/**
+ * 一个 QQ 账号在共享 DO 里的会话状态。
+ * 连接状态必须逐账号保存：所有账号共用同一个 DO 实例，才能只付一份 128MB 常驻时长。
+ */
+interface GatewayConnection {
+  accountId: string;
+  socket?: WebSocket;
+  heartbeatTimer?: ReturnType<typeof setInterval>;
+  reconnectAttempt: number;
+  awaitingHeartbeatAck: boolean;
+  heartbeatInterval: number;
+  lastSequence?: number;
+  queue: Promise<void>;
 }
 
 interface PendingMessage {
@@ -121,29 +136,33 @@ async function sendAccountCommands(bindings: RuntimeBindings, path: '/connect' |
 
   const repository = createRepository(bindings);
   const accounts = await repository.list('accounts');
-  await Promise.all(accounts.filter((account) => account.protocol === 'qq').map(async (account) => {
-    const stub = namespace.get(namespace.idFromName(account.id));
+  const accountIds = accounts.filter((account) => account.protocol === 'qq').map((account) => account.id);
+  // 所有 QQ 账号共用同一个 DO，连接数由 DO 内部维护。
+  const stub = namespace.get(namespace.idFromName(QQ_GATEWAY_OBJECT_NAME));
+  if (path === '/disconnect') {
+    const response = await stub.fetch(new Request('https://qq-gateway.internal/disconnect', { method: 'POST' }));
+    if (!response.ok) throw new Error('Unable to update QQ gateway sessions.');
+    return;
+  }
+  await Promise.all(accountIds.map(async (accountId) => {
     const response = await stub.fetch(new Request(`https://qq-gateway.internal${path}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ accountId: account.id }),
+      body: JSON.stringify({ accountId }),
     }));
     if (!response.ok) throw new Error('Unable to update QQ gateway sessions.');
   }));
 }
 
 export class QQGatewayDurableObject {
-  private socket?: WebSocket;
-  private accountId?: string;
-  private heartbeatTimer?: ReturnType<typeof setInterval>;
-  private messageQueue: Promise<void> = Promise.resolve();
+  /** 每个 QQ 账号一条会话；一个实例托管全部账号，常驻时长只计一份。 */
+  private readonly connections = new Map<string, GatewayConnection>();
+  private readonly enqueueQueues = new Map<string, Promise<void>>();
+  private readonly legacyProbes = new Set<string>();
   private processingQueue: Promise<void> = Promise.resolve();
   private queueMutations: Promise<void> = Promise.resolve();
   private completedHandlers = new Set<string>();
   private approvalClaims: Promise<void> = Promise.resolve();
-  private reconnectAttempt = 0;
-  private awaitingHeartbeatAck = false;
-  private heartbeatInterval = 45_000;
   private readonly fetchImpl: typeof fetch;
   private readonly createWebSocket: (url: string) => WebSocket;
   private readonly resolveAccount: NonNullable<QQGatewayDurableObjectOptions['resolveAccount']>;
@@ -181,13 +200,29 @@ export class QQGatewayDurableObject {
       }
       const account = await this.resolveAccount(body.accountId, this.env);
       if (!account) return Response.json({ error: 'account_unavailable' }, { status: 503 });
-      this.messageQueue = this.messageQueue.catch(() => undefined).then(() => this.enqueueMessage(account, body.message!));
-      try { await this.messageQueue; }
+      // webhook 模式没有 socket，入队串行化单独维护，避免和网关会话状态耦合。
+      const previous = this.enqueueQueues.get(body.accountId) ?? Promise.resolve();
+      const queued = previous.catch(() => undefined).then(() => this.enqueueMessage(account, body.message!));
+      this.enqueueQueues.set(body.accountId, queued);
+      try { await queued; }
       catch { return Response.json({ error: 'queue_unavailable' }, { status: 503 }); }
+      finally { if (this.enqueueQueues.get(body.accountId) === queued) this.enqueueQueues.delete(body.accountId); }
       return Response.json({ queued: true }, { status: 202 });
     }
+    if (request.method === 'POST' && url.pathname === '/legacy-read') {
+      // 账号合并到共享实例后，旧实例仍持有该账号的历史上下文，按需搬迁一次。
+      let body: { key?: unknown } = {};
+      try { body = await request.json() as typeof body; } catch { return Response.json({ error: 'invalid_request' }, { status: 400 }); }
+      if (typeof body.key !== 'string' || !body.key || body.key.length > 512) {
+        return Response.json({ error: 'invalid_request' }, { status: 400 });
+      }
+      return Response.json({ value: await this.state.storage.get(body.key) ?? null });
+    }
     if (request.method === 'POST' && url.pathname === '/disconnect') {
-      await this.disconnect();
+      let body: { accountId?: unknown } = {};
+      try { body = await request.json() as typeof body; } catch { /* disconnect all when the body is absent */ }
+      if (typeof body.accountId === 'string' && body.accountId) await this.disconnect(this.connection(body.accountId));
+      else await this.disconnectAll();
       return Response.json({ connected: false });
     }
 
@@ -206,19 +241,25 @@ export class QQGatewayDurableObject {
         return Response.json({ error: 'invalid_request' }, { status: 400 });
       }
 
+      const connection = this.connection(body.accountId);
       try {
-        await this.connectAccount(body.accountId);
-        return Response.json({ starting: this.accountId === body.accountId }, { status: 202 });
+        await this.connectAccount(connection);
+        return Response.json({ starting: connection.socket !== undefined }, { status: 202 });
       } catch (error) {
         console.error('QQ gateway connect failed.', errorMessage(error));
-        await this.recordGatewayState(false, errorMessage(error));
-        await this.scheduleReconnect();
+        await this.recordGatewayState(connection, false, errorMessage(error));
+        await this.scheduleReconnect(connection);
         return Response.json({ starting: false, retryScheduled: true }, { status: 202 });
       }
     }
 
     if (request.method === 'GET' && url.pathname === '/status') {
-      return Response.json({ connected: this.socket?.readyState === WebSocket.OPEN });
+      return Response.json({
+        connected: [...this.connections.values()].some((connection) => connection.socket?.readyState === WebSocket.OPEN),
+        accounts: [...this.connections.values()].map((connection) => ({
+          accountId: connection.accountId, connected: connection.socket?.readyState === WebSocket.OPEN,
+        })),
+      });
     }
 
     return new Response('Not found', { status: 404 });
@@ -251,14 +292,15 @@ export class QQGatewayDurableObject {
     const writeState = store.setState.bind(store);
     if (action === 'reconnect') {
       if ((this.env.API_METHOD ?? 'webhook') !== 'websocket') return Response.json({ error: 'gateway_disabled' }, { status: 409 });
+      const connection = this.connection(accountId);
       try {
         // Force a fresh QQ Gateway handshake even if the previous socket looks OPEN but is stale.
-        await this.closeSocket();
-        this.reconnectAttempt = 0;
-        await this.connectAccount(accountId);
-        return Response.json({ data: { connected: this.socket?.readyState === WebSocket.OPEN } });
+        await this.closeSocket(connection);
+        connection.reconnectAttempt = 0;
+        await this.connectAccount(connection);
+        return Response.json({ data: { connected: connection.socket?.readyState === WebSocket.OPEN } });
       } catch (error) {
-        await this.recordGatewayState(false, errorMessage(error));
+        await this.recordGatewayState(connection, false, errorMessage(error));
         return Response.json({ error: 'gateway_reconnect_failed' }, { status: 503 });
       }
     }
@@ -293,7 +335,7 @@ export class QQGatewayDurableObject {
       if (body.activityOnly === true) return Response.json({ data: { activity, active } });
       return Response.json({ data: {
         accountId, groupId, externalId: group.externalId, conversationType: group.conversationType ?? 'group', enabled: group.enabled,
-        connected: this.socket?.readyState === WebSocket.OPEN, gatewayMode: this.env.API_METHOD === 'websocket' ? 'websocket' : 'webhook', mode: typeof state.mode === 'string' ? state.mode : configString(group.config, 'bridge_mode', 'chat'),
+        connected: this.connections.get(accountId)?.socket?.readyState === WebSocket.OPEN, gatewayMode: this.env.API_METHOD === 'websocket' ? 'websocket' : 'webhook', mode: typeof state.mode === 'string' ? state.mode : configString(group.config, 'bridge_mode', 'chat'),
         silent: state.silent === true, model: group.model, providerId: group.providerId,
         contextMessages: (await store.getRecent(scope, 1000)).length, initialPromptPending: typeof state.initialPrompt === 'string',
         ...(typeof state.initialPrompt === 'string' ? { initialPrompt: state.initialPrompt } : {}),
@@ -407,14 +449,15 @@ export class QQGatewayDurableObject {
 
   async alarm(): Promise<void> {
     // 重连优先于可能较长的消息处理，避免provider请求阻塞gateway恢复。
-    if ((this.env.API_METHOD ?? 'webhook') !== 'websocket') await this.disconnect();
+    if ((this.env.API_METHOD ?? 'webhook') !== 'websocket') await this.disconnectAll();
     else {
-      const accountId = await this.state.storage.get<string>('accountId');
-      if (accountId) {
-        try { await this.connectAccount(accountId); }
+      // 一个 alarm 服务所有账号：逐个恢复连接，单个账号失败不影响其他账号。
+      for (const accountId of await this.knownAccountIds()) {
+        const connection = this.connection(accountId);
+        try { await this.connectAccount(connection); }
         catch (error) {
-          await this.recordGatewayState(false, errorMessage(error));
-          await this.scheduleReconnect();
+          await this.recordGatewayState(connection, false, errorMessage(error));
+          await this.scheduleReconnect(connection);
         }
       }
     }
@@ -422,26 +465,26 @@ export class QQGatewayDurableObject {
     await this.processingQueue;
   }
 
-  private async connectAccount(accountId: string): Promise<void> {
+  private async connectAccount(connection: GatewayConnection): Promise<void> {
+    const accountId = connection.accountId;
     const account = await this.resolveAccount(accountId, this.env);
     if (!account || !account.account.enabled || !account.pluginEnabled) {
-      await this.disconnect();
+      await this.disconnect(connection);
       return;
     }
 
     const version = `${account.appId}:${account.account.updatedAt}`;
-    const savedVersion = await this.state.storage.get<string>('accountVersion');
+    const savedVersion = await this.state.storage.get<string>(`accountVersion:${accountId}`);
     if (savedVersion !== version) {
-      await this.closeSocket();
-      await this.state.storage.delete('session');
-      await this.state.storage.delete('sequence');
-      await this.state.storage.put('accountVersion', version);
+      await this.closeSocket(connection);
+      await this.state.storage.delete(`session:${accountId}`);
+      await this.state.storage.delete(`sequence:${accountId}`);
+      await this.state.storage.put(`accountVersion:${accountId}`, version);
     }
-    this.accountId = accountId;
-    await this.state.storage.put('accountId', accountId);
-    this.lastSequence = await this.state.storage.get<number>('sequence');
+    await this.rememberAccount(accountId);
+    connection.lastSequence = await this.state.storage.get<number>(`sequence:${accountId}`);
 
-    if (this.socket && this.socket.readyState <= WebSocket.OPEN) {
+    if (connection.socket && connection.socket.readyState <= WebSocket.OPEN) {
       await this.setGatewayAlarm(this.now() + MAINTENANCE_INTERVAL_MS);
       return;
     }
@@ -462,32 +505,33 @@ export class QQGatewayDurableObject {
     }
 
     const socket = this.createWebSocket(gatewayUrl.toString());
-    this.socket = socket;
+    connection.socket = socket;
     socket.addEventListener('message', (event) => {
-      this.messageQueue = this.messageQueue
-        .then(() => this.handleFrame(event.data))
+      connection.queue = connection.queue
+        .then(() => this.handleFrame(connection, event.data))
         .catch(async () => {
-          await this.closeSocket();
-          await this.scheduleReconnect();
+          await this.closeSocket(connection);
+          await this.scheduleReconnect(connection);
         });
-      this.state.waitUntil(this.messageQueue);
+      this.state.waitUntil(connection.queue);
     });
     socket.addEventListener('close', (event) => {
-      if (this.socket !== socket) return;
-      this.clearHeartbeat();
-      this.socket = undefined;
-      this.state.waitUntil(this.recordGatewayState(false, `closed ${event.code} ${event.reason ?? ''}`.trim()));
+      if (connection.socket !== socket) return;
+      this.clearHeartbeat(connection);
+      connection.socket = undefined;
+      this.state.waitUntil(this.recordGatewayState(connection, false, `closed ${event.code} ${event.reason ?? ''}`.trim()));
       if (event.code === 4914 || event.code === 4915) {
-        this.state.waitUntil(this.disconnect());
+        this.state.waitUntil(this.disconnect(connection));
         return;
       }
-      this.state.waitUntil(this.scheduleReconnect());
+      this.state.waitUntil(this.scheduleReconnect(connection));
     });
     socket.addEventListener('error', () => socket.close());
     await this.setGatewayAlarm(this.now() + MAINTENANCE_INTERVAL_MS);
   }
 
-  private async handleFrame(data: string | ArrayBuffer | Blob): Promise<void> {
+  private async handleFrame(connection: GatewayConnection, data: string | ArrayBuffer | Blob): Promise<void> {
+    const accountId = connection.accountId;
     const text = typeof data === 'string' ? data : data instanceof Blob ? await data.text() : new TextDecoder().decode(data);
     const packet = JSON.parse(text) as QQGatewayPacket;
     if (!Number.isInteger(packet.op)) return;
@@ -497,29 +541,29 @@ export class QQGatewayDurableObject {
       if (!hello || typeof hello.heartbeat_interval !== 'number' || !Number.isFinite(hello.heartbeat_interval)) {
         throw new Error('QQ gateway HELLO is invalid.');
       }
-      this.heartbeatInterval = Math.max(1_000, Math.min(120_000, hello.heartbeat_interval));
-      await this.sendIdentifyOrResume();
+      connection.heartbeatInterval = Math.max(1_000, Math.min(120_000, hello.heartbeat_interval));
+      await this.sendIdentifyOrResume(connection);
       return;
     }
 
     if (packet.op === 11) {
-      this.awaitingHeartbeatAck = false;
+      connection.awaitingHeartbeatAck = false;
       return;
     }
 
     if (packet.op === 1) {
-      this.sendHeartbeat();
+      this.sendHeartbeat(connection);
       return;
     }
 
     if (packet.op === 7 || packet.op === 9) {
       if (packet.op === 9) {
-        await this.state.storage.delete('session');
-        await this.state.storage.delete('sequence');
-        this.lastSequence = undefined;
+        await this.state.storage.delete(`session:${accountId}`);
+        await this.state.storage.delete(`sequence:${accountId}`);
+        connection.lastSequence = undefined;
       }
-      await this.closeSocket();
-      await this.scheduleReconnect();
+      await this.closeSocket(connection);
+      await this.scheduleReconnect(connection);
       return;
     }
 
@@ -528,46 +572,45 @@ export class QQGatewayDurableObject {
     if (packet.t === 'READY') {
       const ready = packet.d as { session_id?: unknown } | null;
       if (typeof ready?.session_id === 'string') {
-        await this.state.storage.put('session', {
+        await this.state.storage.put(`session:${accountId}`, {
           sessionId: ready.session_id,
           sequence,
         } satisfies QQGatewaySession);
       }
-      this.reconnectAttempt = 0;
-      this.startHeartbeat();
-      console.log('QQ gateway session ready.', this.accountId);
-      await this.recordGatewayState(true);
+      connection.reconnectAttempt = 0;
+      this.startHeartbeat(connection);
+      console.log('QQ gateway session ready.', accountId);
+      await this.recordGatewayState(connection, true);
     } else if (packet.t === 'RESUMED') {
-      this.reconnectAttempt = 0;
-      this.startHeartbeat();
-      await this.recordGatewayState(true);
+      connection.reconnectAttempt = 0;
+      this.startHeartbeat(connection);
+      await this.recordGatewayState(connection, true);
     } else if (packet.t === 'GROUP_AT_MESSAGE_CREATE' || packet.t === 'GROUP_MESSAGE_CREATE' || packet.t === 'C2C_MESSAGE_CREATE') {
-      await this.handleGroupMessage(packet);
+      await this.handleGroupMessage(connection, packet);
     }
 
     if (sequence !== null) {
-      this.lastSequence = sequence;
-      await this.state.storage.put('sequence', sequence);
-      const session = await this.state.storage.get<QQGatewaySession>('session');
-      if (session) await this.state.storage.put('session', { ...session, sequence });
+      connection.lastSequence = sequence;
+      await this.state.storage.put(`sequence:${accountId}`, sequence);
+      const session = await this.state.storage.get<QQGatewaySession>(`session:${accountId}`);
+      if (session) await this.state.storage.put(`session:${accountId}`, { ...session, sequence });
     }
   }
 
-  private async sendIdentifyOrResume(): Promise<void> {
-    const accountId = this.accountId ?? await this.state.storage.get<string>('accountId');
-    if (!accountId) throw new Error('QQ account is not configured.');
+  private async sendIdentifyOrResume(connection: GatewayConnection): Promise<void> {
+    const accountId = connection.accountId;
     const account = await this.resolveAccount(accountId, this.env);
     if (!account) throw new Error('QQ account is unavailable.');
     const accessToken = await this.getAccessToken(account);
-    const session = await this.state.storage.get<QQGatewaySession>('session');
+    const session = await this.state.storage.get<QQGatewaySession>(`session:${accountId}`);
 
     if (session?.sessionId && Number.isSafeInteger(session.sequence)) {
-      this.sendPacket({
+      this.sendPacket(connection, {
         op: 6,
         d: { token: `QQBot ${accessToken}`, session_id: session.sessionId, seq: session.sequence },
       });
     } else {
-      this.sendPacket({
+      this.sendPacket(connection, {
         op: 2,
         d: {
           token: `QQBot ${accessToken}`,
@@ -579,9 +622,8 @@ export class QQGatewayDurableObject {
     }
   }
 
-  private async handleGroupMessage(packet: QQGatewayPacket): Promise<void> {
-    const accountId = this.accountId ?? await this.state.storage.get<string>('accountId');
-    if (!accountId) return;
+  private async handleGroupMessage(connection: GatewayConnection, packet: QQGatewayPacket): Promise<void> {
+    const accountId = connection.accountId;
     const account = await this.resolveAccount(accountId, this.env);
     if (!account || !account.account.enabled || !account.pluginEnabled) return;
 
@@ -620,14 +662,7 @@ export class QQGatewayDurableObject {
   }
 
   private async drainPendingMessages(): Promise<void> {
-    const accountId = await this.state.storage.get<string>('queueAccountId');
-    if (!accountId) return;
-    const account = await this.resolveAccount(accountId, this.env);
-    if (!account) {
-      await this.updatePending((waiting) => waiting.map((entry) => ({ ...entry, dueAt: Math.max(entry.dueAt, this.now() + 60_000) })));
-      await this.schedulePendingAlarm();
-      return;
-    }
+    // 队列跨账号共享：账号按每条消息的 accountId 解析，不再依赖单一 queueAccountId。
     const pending = await this.state.storage.get<PendingMessage[]>('pendingMessages') ?? [];
     const due: PendingMessage[] = [];
     for (const entry of pending.filter((item) => item.dueAt <= this.now()).slice(0, 100)) {
@@ -647,6 +682,13 @@ export class QQGatewayDurableObject {
       if (processed.has(entry.message.eventId ?? entry.message.id)) continue;
       const batch = entry.message.isWake ? [entry] : due.filter((item) => !processed.has(item.message.eventId ?? item.message.id) && !item.message.isWake && this.messageScope(item.message) === this.messageScope(entry.message));
       const latest = batch[batch.length - 1].message;
+      const account = await this.resolveAccount(latest.accountId, this.env);
+      if (!account) {
+        await this.updatePending((current) => current.map((item) => batch.some((done) => (done.message.eventId ?? done.message.id) === (item.message.eventId ?? item.message.id))
+          ? { ...item, dueAt: Math.max(item.dueAt, this.now() + 60_000) } : item));
+        for (const item of batch) processed.add(item.message.eventId ?? item.message.id);
+        continue;
+      }
       const combined: QQGroupMessage = batch.length > 1 ? {
         ...latest, text: batch.map((item) => item.message.text).join('\n'),
         mentionsBot: batch.some((item) => item.message.mentionsBot),
@@ -739,6 +781,7 @@ export class QQGatewayDurableObject {
   }
 
   private async scheduleWake(account: QQAccountContext, source: QQGroupMessage, seconds: number, reason: string): Promise<void> {
+    if (source.accountId !== account.account.id) throw new Error('Wake target does not belong to this account.');
     const eventId = `wake:${crypto.randomUUID()}`;
     const message: QQGroupMessage = {
       ...source, eventId, text: reason.slice(0, 1000), attachments: [], batchMessages: undefined,
@@ -746,7 +789,6 @@ export class QQGatewayDurableObject {
     };
     // 保留原始消息用于上下文；唤醒发送走主动消息，不复用过期的被动msg_id。
     const dueAt = this.now() + Math.max(1, Math.min(86_400, seconds)) * 1000;
-    await this.state.storage.put('queueAccountId', account.account.id);
     await this.updatePending((pending) => [...pending, { message, dueAt, attempts: 0 }]);
   }
 
@@ -769,9 +811,9 @@ export class QQGatewayDurableObject {
     return removed;
   }
 
-  private async recordGatewayState(connected: boolean, error?: string): Promise<void> {
+  private async recordGatewayState(connection: GatewayConnection, connected: boolean, error?: string): Promise<void> {
     const db = this.env.DB;
-    const accountId = this.accountId ?? await this.state.storage.get<string>('accountId');
+    const accountId = connection.accountId;
     if (!db || !accountId) return;
     const at = new Date(this.now()).toISOString();
     const value = JSON.stringify({ accountId, connected, ...(error ? { error: error.slice(0, 500) } : {}), updatedAt: at });
@@ -865,8 +907,7 @@ export class QQGatewayDurableObject {
     let identity: unknown;
     try { identity = JSON.parse(scope); } catch { return undefined; }
     if (!Array.isArray(identity) || identity.length !== 3 || identity[1] !== 'group' || identity.some((part) => typeof part !== 'string')) return undefined;
-    const accountId = this.accountId ?? await this.state.storage.get<string>('queueAccountId') ?? await this.state.storage.get<string>('accountId');
-    if (identity[0] !== accountId) return undefined;
+    const accountId = identity[0];
     const group = (await createRepository(this.env).list('groups')).find((entry) =>
       entry.accountId === accountId && matchesConversationId(entry.externalId, identity[2]) && (entry.conversationType ?? 'group') === 'group');
     return group?.id;
@@ -877,12 +918,46 @@ export class QQGatewayDurableObject {
     const current = await this.readJson<ChatMessage[]>(key);
     if (current !== undefined) return current;
     const legacyId = await this.legacyGroupId(scope);
-    if (!legacyId) return [];
-    const legacy = await this.readJson<ChatMessage[]>(`context:${encodeURIComponent(legacyId)}`);
-    if (!legacy) return [];
-    const retained = completeRecentTurns(legacy, MAX_CONTEXT_ENTRIES);
-    await this.writeJson(key, retained, 2 * 1024 * 1024);
-    return retained;
+    if (legacyId) {
+      const legacy = await this.readJson<ChatMessage[]>(`context:${encodeURIComponent(legacyId)}`);
+      if (legacy) {
+        const retained = completeRecentTurns(legacy, MAX_CONTEXT_ENTRIES);
+        await this.writeJson(key, retained, 2 * 1024 * 1024);
+        return retained;
+      }
+    }
+    const accountId = await this.scopeAccountId(scope);
+    const remote = accountId ? await this.legacyValue<ChatMessage[]>(accountId, key) : undefined;
+    if (Array.isArray(remote) && remote.length) {
+      const retained = completeRecentTurns(remote, MAX_CONTEXT_ENTRIES);
+      await this.writeJson(key, retained, 2 * 1024 * 1024);
+      return retained;
+    }
+    return [];
+  }
+
+  private async scopeAccountId(scope: string): Promise<string | undefined> {
+    try {
+      const identity = JSON.parse(scope) as unknown;
+      return Array.isArray(identity) && typeof identity[0] === 'string' ? identity[0] : undefined;
+    } catch { return undefined; }
+  }
+
+  /** 读取按账号拆分的旧 Durable Object 中的键，用于一次性搬迁；失败按无数据处理。 */
+  private async legacyValue<T>(accountId: string, key: string): Promise<T | undefined> {
+    const namespace = this.env.QQ_GATEWAY_SESSIONS as QQGatewayNamespace | undefined;
+    if (!namespace || !accountId || accountId === QQ_GATEWAY_OBJECT_NAME) return undefined;
+    const probe = `${accountId}\u0000${key}`;
+    if (this.legacyProbes.has(probe)) return undefined;
+    this.legacyProbes.add(probe);
+    try {
+      const response = await namespace.get(namespace.idFromName(accountId)).fetch(new Request('https://qq-gateway.internal/legacy-read', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ key }),
+      }));
+      if (!response.ok) return undefined;
+      const payload = await response.json() as { value?: T | null };
+      return payload?.value ?? undefined;
+    } catch { return undefined; }
   }
 
   private async claimApproval(scopeKey: string, approvalId: string): Promise<boolean> {
@@ -908,7 +983,18 @@ export class QQGatewayDurableObject {
       },
       replace: async (groupId, entries) => this.writeJson(`context:${encodeURIComponent(groupId)}`, completeRecentTurns(entries, MAX_CONTEXT_ENTRIES), 2 * 1024 * 1024),
       clear: async (groupId) => this.writeJson(`context:${encodeURIComponent(groupId)}`, [], 2 * 1024 * 1024),
-      getState: async (groupId) => await this.readJson<JsonObject>(`chatState:${encodeURIComponent(groupId)}`) ?? {},
+      getState: async (groupId) => {
+        const key = `chatState:${encodeURIComponent(groupId)}`;
+        const local = await this.readJson<JsonObject>(key);
+        if (local !== undefined) return local;
+        const accountId = await this.scopeAccountId(groupId);
+        const remote = accountId ? await this.legacyValue<JsonObject>(accountId, key) : undefined;
+        if (remote && typeof remote === 'object') {
+          await this.writeJson(key, remote, 1024 * 1024);
+          return remote;
+        }
+        return {};
+      },
       setState: async (groupId, value) => this.writeJson(`chatState:${encodeURIComponent(groupId)}`, value, 1024 * 1024),
       claimApproval: (scopeKey, approvalId) => this.claimApproval(scopeKey, approvalId),
     };
@@ -989,59 +1075,104 @@ export class QQGatewayDurableObject {
     await this.state.storage.put(key, [...entries, { id: hash, at: this.now() }]);
   }
 
-  private sendHeartbeat(): void {
-    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return;
-    if (this.awaitingHeartbeatAck) {
-      this.socket.close(4000, 'heartbeat ack timeout');
+  private sendHeartbeat(connection: GatewayConnection): void {
+    const socket = connection.socket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    if (connection.awaitingHeartbeatAck) {
+      socket.close(4000, 'heartbeat ack timeout');
       return;
     }
-    this.awaitingHeartbeatAck = true;
+    connection.awaitingHeartbeatAck = true;
     try {
-      this.sendPacket({ op: 1, d: this.lastSequence ?? null });
+      this.sendPacket(connection, { op: 1, d: connection.lastSequence ?? null });
     } catch {
-      this.socket.close();
+      socket.close();
     }
   }
 
-  private lastSequence?: number;
-
-  private startHeartbeat(): void {
-    this.clearHeartbeat();
-    this.heartbeatTimer = setInterval(() => this.sendHeartbeat(), this.heartbeatInterval);
+  private startHeartbeat(connection: GatewayConnection): void {
+    this.clearHeartbeat(connection);
+    connection.heartbeatTimer = setInterval(() => this.sendHeartbeat(connection), connection.heartbeatInterval);
   }
 
-  private clearHeartbeat(): void {
-    if (this.heartbeatTimer !== undefined) clearInterval(this.heartbeatTimer);
-    this.heartbeatTimer = undefined;
-    this.awaitingHeartbeatAck = false;
+  private clearHeartbeat(connection: GatewayConnection): void {
+    if (connection.heartbeatTimer !== undefined) clearInterval(connection.heartbeatTimer);
+    connection.heartbeatTimer = undefined;
+    connection.awaitingHeartbeatAck = false;
   }
 
-  private sendPacket(packet: Record<string, unknown>): void {
-    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) throw new Error('QQ gateway socket is not open.');
-    this.socket.send(JSON.stringify(packet));
+  private sendPacket(connection: GatewayConnection, packet: Record<string, unknown>): void {
+    if (!connection.socket || connection.socket.readyState !== WebSocket.OPEN) throw new Error('QQ gateway socket is not open.');
+    connection.socket.send(JSON.stringify(packet));
   }
 
-  private async closeSocket(): Promise<void> {
-    this.clearHeartbeat();
-    const socket = this.socket;
-    this.socket = undefined;
+  private async closeSocket(connection: GatewayConnection): Promise<void> {
+    this.clearHeartbeat(connection);
+    const socket = connection.socket;
+    connection.socket = undefined;
     if (socket && socket.readyState < WebSocket.CLOSING) socket.close(1000, 'reconnecting');
   }
 
-  private async disconnect(): Promise<void> {
-    this.accountId = undefined;
-    await this.closeSocket();
+  /** 由账号 id 取得（或新建）会话；共享 DO 内所有账号都走这里。 */
+  private connection(accountId: string): GatewayConnection {
+    const existing = this.connections.get(accountId);
+    if (existing) return existing;
+    const created: GatewayConnection = {
+      accountId, reconnectAttempt: 0, awaitingHeartbeatAck: false, heartbeatInterval: 45_000, queue: Promise.resolve(),
+    };
+    this.connections.set(accountId, created);
+    return created;
+  }
+
+  private async knownAccountIds(): Promise<string[]> {
+    const stored = await this.state.storage.get<string[]>('accountIds') ?? [];
+    const legacy = await this.state.storage.get<string>('accountId');
+    return [...new Set([...stored, ...this.connections.keys(), ...(typeof legacy === 'string' && legacy ? [legacy] : [])])].slice(0, 20);
+  }
+
+  private async rememberAccount(accountId: string): Promise<void> {
+    const stored = await this.state.storage.get<string[]>('accountIds') ?? [];
+    if (stored.includes(accountId)) return;
+    await this.state.storage.put('accountIds', [...stored, accountId].slice(-20));
+  }
+
+  private async forgetAccount(accountId: string): Promise<void> {
+    this.connections.delete(accountId);
+    const stored = await this.state.storage.get<string[]>('accountIds') ?? [];
+    const next = stored.filter((entry) => entry !== accountId);
+    if (next.length) await this.state.storage.put('accountIds', next);
+    else await this.state.storage.delete('accountIds');
+    await this.state.storage.delete(`session:${accountId}`);
+    await this.state.storage.delete(`sequence:${accountId}`);
+    await this.state.storage.delete(`accountVersion:${accountId}`);
+  }
+
+  private async disconnect(connection: GatewayConnection): Promise<void> {
+    await this.closeSocket(connection);
+    await this.forgetAccount(connection.accountId);
+    // 还有其它账号在连时不能删掉 alarm，否则其余账号失去维护与重连。
+    if (this.connections.size === 0) {
+      await this.state.storage.delete('gatewayAlarmAt');
+      await this.state.storage.deleteAlarm();
+    } else {
+      await this.setGatewayAlarm(this.now() + MAINTENANCE_INTERVAL_MS);
+    }
+    await this.schedulePendingAlarm();
+  }
+
+  private async disconnectAll(): Promise<void> {
+    for (const connection of [...this.connections.values()]) await this.closeSocket(connection);
+    this.connections.clear();
+    await this.state.storage.delete('accountIds');
     await this.state.storage.delete('accountId');
     await this.state.storage.delete('gatewayAlarmAt');
     await this.state.storage.deleteAlarm();
     await this.schedulePendingAlarm();
   }
 
-  private async scheduleReconnect(): Promise<void> {
-    if (!this.accountId) this.accountId = await this.state.storage.get<string>('accountId');
-    if (!this.accountId) return;
-    const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** Math.min(this.reconnectAttempt, 6));
-    this.reconnectAttempt += 1;
+  private async scheduleReconnect(connection: GatewayConnection): Promise<void> {
+    const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** Math.min(connection.reconnectAttempt, 6));
+    connection.reconnectAttempt += 1;
     await this.setGatewayAlarm(this.now() + delay);
   }
 }

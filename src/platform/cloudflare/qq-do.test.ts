@@ -578,7 +578,7 @@ describe('Cloudflare QQ gateway Durable Object', () => {
       url: 'https://api.bot.qq.com/v2/groups/group-1/messages',
       body: { msg_type: 0, content: 'gateway reply', msg_id: 'message-1', msg_seq: 1 },
     }]);
-    expect(storage.values.get('session')).toEqual({ sessionId: 'session-1', sequence: 11 });
+    expect(storage.values.get(`session:${bot.account.id}`)).toEqual({ sessionId: 'session-1', sequence: 11 });
 
     firstSocket.close(1006);
     await drain(storage);
@@ -594,5 +594,58 @@ describe('Cloudflare QQ gateway Durable Object', () => {
     });
 
     await restartedObject.fetch(new Request('https://qq-gateway.internal/disconnect', { method: 'POST' }));
+  });
+
+  it('hosts every QQ account in one object so a single instance is billed', async () => {
+    const first = account(`shared-a-${crypto.randomUUID()}`);
+    const second = account(`shared-b-${crypto.randomUUID()}`);
+    const storage = state();
+    const sockets: TestWebSocket[] = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/gateway/bot')) return Response.json({ url: 'wss://api.bot.qq.com/gateway' });
+      return new Response(null, { status: 404 });
+    });
+    const object = new QQGatewayDurableObject(
+      storage as unknown as ConstructorParameters<typeof QQGatewayDurableObject>[0],
+      { API_METHOD: 'websocket', PLATFORM: 'cloudflare' },
+      {
+        fetch: fetchImpl as unknown as typeof globalThis.fetch,
+        createWebSocket: (url: string) => {
+          const socket = new TestWebSocket(url);
+          sockets.push(socket);
+          return socket as unknown as WebSocket;
+        },
+        resolveAccount: async (accountId: string) => accountId === first.account.id ? first : accountId === second.account.id ? second : null,
+        getAccessToken: async () => 'gateway-token',
+        handleMessage: async () => undefined,
+        now: () => 1000,
+      },
+    );
+
+    for (const bot of [first, second]) {
+      const response = await object.fetch(new Request('https://qq-gateway.internal/connect', {
+        method: 'POST', body: JSON.stringify({ accountId: bot.account.id }),
+      }));
+      expect(response.status).toBe(202);
+    }
+    expect(sockets).toHaveLength(2);
+    expect(storage.values.get('accountIds')).toEqual([first.account.id, second.account.id]);
+
+    sockets[0].sendFrame({ op: 10, d: { heartbeat_interval: 45_000 } });
+    sockets[1].sendFrame({ op: 10, d: { heartbeat_interval: 45_000 } });
+    await drain(storage);
+    expect(sockets[0].sent).toHaveLength(1);
+    expect(sockets[1].sent).toHaveLength(1);
+
+    sockets[0].sendFrame({ op: 0, s: 1, t: 'READY', d: { session_id: 'session-a' } });
+    sockets[1].sendFrame({ op: 0, s: 2, t: 'READY', d: { session_id: 'session-b' } });
+    await drain(storage);
+    expect(storage.values.get(`session:${first.account.id}`)).toMatchObject({ sessionId: 'session-a' });
+    expect(storage.values.get(`session:${second.account.id}`)).toMatchObject({ sessionId: 'session-b' });
+
+    await object.fetch(new Request('https://qq-gateway.internal/disconnect', { method: 'POST' }));
+    expect(storage.values.has('accountIds')).toBe(false);
+    expect(sockets.every((socket) => socket.readyState === WebSocket.CLOSED)).toBe(true);
   });
 });
