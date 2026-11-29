@@ -176,19 +176,26 @@ export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
             capHit = /spending cap/i.test(queueError);
           }
         }
+        const payloadDetail = payload.d as { group_openid?: unknown; author?: { member_openid?: unknown } } | undefined;
+        const groupId = typeof payloadDetail?.group_openid === 'string' ? payloadDetail.group_openid : '';
+        const userId = typeof payloadDetail?.author?.member_openid === 'string' ? payloadDetail.author.member_openid : '';
         if (!queued && capHit) {
           // DO 被消费上限挡住时不能静默丢消息：先 ACK，再在 Worker 内用 D1 存储处理。
           const processing = processInline(account, message, bindings);
-          await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, t: payload.t ?? '', op: payload.op, queued: false, fallback: 'inline', error: queueError });
-          try { context.executionCtx.waitUntil(processing.catch(() => undefined)); }
-          catch { await processing.catch(() => undefined); }
+          await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, account: account.account.id, group: groupId, user: userId, t: payload.t ?? '', op: payload.op, queued: false, fallback: 'inline', error: queueError });
+          const outcome = processing.then(
+            () => recordWebhookEvent(bindings, { event: 'processed', appId: account.appId, account: account.account.id, group: groupId }),
+            (error: unknown) => recordWebhookEvent(bindings, { event: 'failed', appId: account.appId, account: account.account.id, group: groupId, error: error instanceof Error ? error.message : String(error) }),
+          );
+          try { context.executionCtx.waitUntil(outcome); }
+          catch { await outcome; }
           return context.json(ACK);
         }
         if (!queued) {
-          await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, t: payload.t ?? '', queued: false, error: queueError });
+          await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, account: account.account.id, group: groupId, user: userId, t: payload.t ?? '', queued: false, error: queueError });
           return context.json({ error: 'queue_unavailable' }, 503);
         }
-        await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, t: payload.t ?? '', queued: true });
+        await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, account: account.account.id, group: groupId, user: userId, t: payload.t ?? '', queued: true });
       } else {
         await processInline(account, message, bindings);
       }
