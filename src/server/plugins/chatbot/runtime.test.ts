@@ -3,6 +3,7 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
 import type { D1DatabaseLike, D1StatementLike, GroupRecord, KVNamespaceLike, RuntimeBindings } from '../../../shared/types';
 import { createPersistentChatbotStores, createStoredChatbotHandler } from './runtime';
+import { resolveGroupConfig } from './policies';
 import { createRepository } from '../../storage/repository';
 import { encryptSecrets } from '../../storage/secrets';
 import { sendQQMedia } from '../../protocols/qq/api';
@@ -297,6 +298,16 @@ describe('persistent chatbot cost accounting', () => {
     const costState = JSON.parse([...values.entries()].find(([key]) => key.startsWith('nonebotmaker:chatbot:cost:'))![1]);
     expect(costState.totalSpend).toBeCloseTo(0.00019, 8);
     expect(requests.filter(({ url }) => url.endsWith('/messages'))).toHaveLength(1);
+  });
+
+  it('passes a voice policy speech provider through the resolved config', () => {
+    const config = resolveGroupConfig({ config: {} }, {
+      voice: {
+        id: 'voice-1', type: 'voice', name: 'Voice', description: '', enabled: true, providerId: 'speech-1',
+        config: { voice_model: 's2.1-pro' }, createdAt: '', updatedAt: '',
+      },
+    }, {});
+    expect(config).toMatchObject({ voice_model: 's2.1-pro', voice_provider_id: 'speech-1' });
   });
 
   it('expires context envelopes even when a BLOB provider does not support TTL', async () => {

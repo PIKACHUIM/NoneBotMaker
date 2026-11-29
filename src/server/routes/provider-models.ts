@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import type { JsonObject, ProviderRecord, RuntimeBindings } from '../../shared/types';
+import { FISH_AUDIO_MODELS, isFishAudioHost } from '../../shared/fish-audio';
 import { decryptSecrets } from '../storage/secrets';
 import { createRepository, StorageUnavailableError } from '../storage/repository';
 import { openAiEndpoint } from '../plugins/chatbot/network';
@@ -60,6 +61,8 @@ async function readLimitedBody(response: Response): Promise<string> {
 }
 
 export async function discoverProviderModels(provider: ProviderRecord, fetchImpl: typeof fetch = fetch): Promise<string[]> {
+  // Fish Audio has no OpenAI-compatible /v1/models endpoint; its TTS engines are fixed.
+  if (isFishAudioHost(provider.baseUrl)) return [...FISH_AUDIO_MODELS];
   const url = modelEndpoint(provider.baseUrl);
   const headers = new Headers({ Accept: 'application/json' });
   if (provider.apiKey) headers.set('Authorization', `Bearer ${provider.apiKey}`);

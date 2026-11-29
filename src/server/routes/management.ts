@@ -245,6 +245,7 @@ function normalizedRecord(kind: RecordKind, data: JsonObject, id: string, create
         description: stringField(data, 'description', ''), enabled: booleanField(data, 'enabled', true),
         config: policyConfig,
       };
+      if (policyType === 'voice') return { ...base, providerId: stringField(data, 'providerId', '') };
       if (policyType !== 'identity') return base;
       const reasoningEffort = stringField(data, 'reasoningEffort', 'default');
       if (!['default', 'low', 'medium', 'high'].includes(reasoningEffort)) throw new ApiError(400, 'invalid_reasoningEffort');

@@ -168,7 +168,7 @@ export interface PolicyRecord {
   name: string;
   description: string;
   enabled: boolean;
-  /** Identity policies only: one default persona and the provider/model for attached conversations. */
+  /** Identity policies: default persona/provider/model. Voice policies: optional dedicated speech provider. */
   persona?: string;
   providerId?: string;
   model?: string;

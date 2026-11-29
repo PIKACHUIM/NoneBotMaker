@@ -2046,7 +2046,8 @@ function policySummary(type: PolicyType, policy: PolicyRecord, providers: Provid
     return [config.agent_stream === true ? 'stream' : 'buffered', `${count('agent_max_rounds', 5)} rounds`, `${count('agent_max_output_tokens', 4096)} tok`, `T ${count('agent_temperature', 0.7)}`].join(' · ');
   }
   if (type === 'voice') {
-    return [value('voice_model', '—'), value('voice_protocol', 'auto'), value('voice_id', 'default'), `${count('voice_speed', 1)}x`, `${count('voice_max_text_chars', 500)} chars`].join(' · ');
+    const speechProvider = providers.find((item) => item.id === policy.providerId);
+    return [value('voice_model', '—'), speechProvider?.name ?? '', value('voice_protocol', 'auto'), value('voice_id', 'default'), `${count('voice_speed', 1)}x`, `${count('voice_max_text_chars', 500)} chars`].filter(Boolean).join(' · ');
   }
   if (type === 'cost') return `USD · daily $${count('dailyCostLimit', 0)} · monthly $${count('monthlyCostLimit', 0)} · total $${count('totalCostLimit', 0)}`;
   if (type === 'memory') return [value('memoryMode', 'manual'), `${count('maxEntries', 100)} items`, `${count('retentionDays', 7)} days`, value('memoryContextLength', '32K')].join(' · ');
@@ -2102,7 +2103,7 @@ function PolicyPanel({ type, data, providers, libraries, tools = [], onRefresh, 
           persona: String(values.persona ?? ''), systemPrompt: String(values.systemPrompt ?? ''),
           reasoningEffort: values.reasoningEffort as PolicyRecord['reasoningEffort'],
           skillIds: values.skillIds as string[] ?? [], mcpIds: values.mcpIds as string[] ?? [], ruleIds: values.ruleIds as string[] ?? [], toolIds: values.toolIds as string[] ?? [],
-        } : {}),
+        } : type === 'voice' ? { providerId: String(values.providerId ?? '') } : {}),
       }, editing?.id);
       drawer.close(); onRefresh();
     } catch (reason) { onError(reason); }
@@ -2122,6 +2123,7 @@ function PolicyPanel({ type, data, providers, libraries, tools = [], onRefresh, 
       <Form form={form} layout="vertical" requiredMark={false} onFinish={save}>
         <Form.Item name="name" label={tr('策略名称')} rules={[{ required: true, message: tr('请输入名称') }]}><Input placeholder={tr('例如：群聊默认身份')} /></Form.Item>
         <Form.Item name="description" label={tr('策略说明')}><Input.TextArea rows={2} placeholder={tr('说明该策略的适用范围')} /></Form.Item>
+        {type === 'voice' && <Form.Item name="providerId" label={tr('语音供应商')} extra={tr('留空则沿用群聊或身份策略的对话供应商；Fish Audio 等独立语音供应商请在这里选择。')}><Select allowClear placeholder={tr('沿用对话供应商')} options={providers.filter((item) => item.enabled).map((item) => ({ label: item.name, value: item.id }))} /></Form.Item>}
         {isIdentity && <>
           <div className="form-grid two-cols">
             <Form.Item name="providerId" label={tr('AI供应商')}><Select allowClear placeholder={tr('沿用插件默认')} options={providers.filter((item) => item.enabled).map((item) => ({ label: item.name, value: item.id }))} /></Form.Item>

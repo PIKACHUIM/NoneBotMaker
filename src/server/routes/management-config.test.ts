@@ -588,6 +588,15 @@ describe('capability policies', () => {
     expect((await writeRequest(setup, '/policies', { type: 'unknown', name: 'Nope' })).status).toBe(400);
   });
 
+  it('persists a dedicated speech provider on voice policies', async () => {
+    const setup = configuredApp();
+    const voice = (await json(await writeRequest(setup, '/policies', {
+      type: 'voice', name: 'Fish speech', providerId: 'provider-1',
+      config: { voice_model: 's2.1-pro', voice_protocol: 'fish', voice_id: '933563129e564b19a115bedd57b7406a' },
+    }))).data as JsonObject;
+    expect(voice).toMatchObject({ type: 'voice', providerId: 'provider-1', config: { voice_model: 's2.1-pro', voice_protocol: 'fish' } });
+  });
+
   it('applies referenced policies to conversation settings and blocks deleting policies in use', async () => {
     const setup = configuredApp({ bridge_max_message_chars: 1200, bridge_mode: 'reserved', agent_temperature: 0.2 });
     const identity = (await json(await writeRequest(setup, '/policies', {

@@ -41,7 +41,10 @@ export function resolveGroupConfig(
   layers: GroupPolicyLayers,
   pluginConfig: JsonObject | undefined,
 ): JsonObject {
-  return effectivePolicyConfig(pluginConfig, layers, group.config);
+  const config = effectivePolicyConfig(pluginConfig, layers, group.config);
+  // The voice policy may point at a dedicated speech provider instead of the chat provider.
+  if (layers.voice?.providerId) config.voice_provider_id = layers.voice.providerId;
+  return config;
 }
 
 /** Rewrites a conversation record so the chatbot runtime reads resolved policy values directly. */

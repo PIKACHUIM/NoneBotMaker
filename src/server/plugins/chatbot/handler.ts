@@ -1230,16 +1230,22 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
         return 'media sent';
       }));
       const voiceModel = configString(config, 'voice_model').trim();
-      if (voiceModel && dependencies.sendMedia && dependencies.setState && explicitSpeechRequest) {
+      const speechProviderId = voiceModel ? configString(config, 'voice_provider_id').trim() : '';
+      const speechProvider = speechProviderId ? await dependencies.findProvider(speechProviderId) : provider;
+      if (speechProvider?.apiKey && speechProvider.apiKey !== provider.apiKey) secrets.push(speechProvider.apiKey);
+      if (voiceModel && speechProviderId && !speechProvider?.enabled) {
+        await log('out', '', 'speech_provider_unavailable', { providerId: speechProviderId, found: Boolean(speechProvider) });
+      } else if (voiceModel && dependencies.sendMedia && dependencies.setState && explicitSpeechRequest && speechProvider?.enabled) {
         const speechPrice = await dependencies.findPrice?.(voiceModel, 'characters');
-        if (speechPrice?.enabled && speechPrice.unit === 'characters' && Number.isFinite(speechPrice.inputCostPerMillion) && speechPrice.inputCostPerMillion >= 0) {
+        const speechMultiplier = speechProvider.priceMultiplier ?? 1;
+        if (speechPrice?.enabled && speechPrice.unit === 'characters' && Number.isFinite(speechPrice.inputCostPerMillion) && speechPrice.inputCostPerMillion >= 0 && Number.isFinite(speechMultiplier) && speechMultiplier >= 0) {
           tools.push(tool('chat_tts', '用户已明确要求语音，仅合成并发送当前会话的语音回复。', { text: { type: 'string', minLength: 1, maxLength: Math.trunc(configNumber(config, 'voice_max_text_chars', 500, 1, 4096)) } }, ['text'], async (args) => {
             if (!explicitSpeechRequest || !(await dependencies.isWithinCostLimits(group, now()))) throw new Error('Speech request is not authorized or budget was reached.');
             assertVoiceSendCapacity();
-            const speech = await createSpeech(provider, { model: voiceModel, input: String(args.text), voice: configString(config, 'voice_id', ''), speed: configNumber(config, 'voice_speed', 1, 0.25, 4), protocol: configString(config, 'voice_protocol', 'auto') as 'auto' | 'openai' | 'gemini' | 'minimax' | 'fish', maxBytes: Math.trunc(configNumber(config, 'voice_max_bytes', 5 * 1024 * 1024, 1024, 5 * 1024 * 1024)), maxTextChars: Math.trunc(configNumber(config, 'voice_max_text_chars', 500, 1, 4096)) }, fetchImpl);
-            const amount = speech.inputCharacters * speechPrice.inputCostPerMillion * multiplier / 1_000_000;
+            const speech = await createSpeech(speechProvider, { model: voiceModel, input: String(args.text), voice: configString(config, 'voice_id', ''), speed: configNumber(config, 'voice_speed', 1, 0.25, 4), protocol: configString(config, 'voice_protocol', 'auto') as 'auto' | 'openai' | 'gemini' | 'minimax' | 'fish', maxBytes: Math.trunc(configNumber(config, 'voice_max_bytes', 5 * 1024 * 1024, 1024, 5 * 1024 * 1024)), maxTextChars: Math.trunc(configNumber(config, 'voice_max_text_chars', 500, 1, 4096)) }, fetchImpl);
+            const amount = speech.inputCharacters * speechPrice.inputCostPerMillion * speechMultiplier / 1_000_000;
             await dependencies.recordGroupCost(group, amount, now());
-            await log('out', '', 'speech_completed', { model: speech.model, requestedModel: voiceModel, providerId: provider.id, protocol: configString(config, 'voice_protocol', 'auto'), priceId: speechPrice.id, usage: { unit: 'characters', inputCharacters: speech.inputCharacters }, cost: amount, media: { type: 'audio', contentType: speech.contentType, size: speech.bytes.byteLength } });
+            await log('out', '', 'speech_completed', { model: speech.model, requestedModel: voiceModel, providerId: speechProvider.id, protocol: configString(config, 'voice_protocol', 'auto'), priceId: speechPrice.id, usage: { unit: 'characters', inputCharacters: speech.inputCharacters }, cost: amount, media: { type: 'audio', contentType: speech.contentType, size: speech.bytes.byteLength } });
             if (!(await (dependencies.reserveOutbound ?? reserveOutbound)(key, 1, now(), Math.trunc(configNumber(config, 'bridge_max_messages_per_minute', 6, 1, 60))))) throw new Error('Outbound message rate limit reached.');
             seq += 1;
             await dependencies.sendMedia!(account, message.groupId, message.id, { type: 'audio', bytes: speech.bytes, contentType: speech.contentType, filename: speech.filename }, { seq, conversationType: kind, ...(message.replyToken ? { replyToken: message.replyToken } : {}) });

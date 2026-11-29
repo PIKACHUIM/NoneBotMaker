@@ -1,4 +1,5 @@
 import type { ProviderRecord } from '../../shared/types';
+import { isFishAudioHost, isFishAudioModel } from '../../shared/fish-audio';
 import { boundedBytes, boundedText, geminiEndpoint, isMissingModelError, openAiEndpoint, publicHttpsUrl, safeFetch } from './chatbot/network';
 
 export type SpeechProtocol = 'openai' | 'gemini' | 'minimax' | 'fish';
@@ -27,25 +28,14 @@ const DEFAULT_VOICES: Record<SpeechProtocol, string> = { openai: 'alloy', gemini
 const AUDIO_CONTENT_TYPES = ['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'application/octet-stream'];
 /** Google renames TTS previews frequently; a model-id 404 falls through to a sibling. */
 const GEMINI_TTS_FALLBACKS = ['gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts', 'gemini-3.8-flash-tts', 'gemini-4-argon-tts'];
-/** Fish Audio model ids accepted by the `model` request header. */
-const FISH_TTS_MODELS = new Set(['s1', 's2-pro', 's2.1-pro', 's2.1-pro-free', 'drama-3', 's3-pro']);
 
 /** Picks the speech protocol from an explicit setting, the provider host or the model naming convention. */
 export function speechProtocolFor(model: string, configured: unknown = 'auto', baseUrl = ''): SpeechProtocol {
   if (configured === 'openai' || configured === 'gemini' || configured === 'minimax' || configured === 'fish') return configured;
-  if (isFishEndpoint(baseUrl) || FISH_TTS_MODELS.has(model.trim().toLowerCase())) return 'fish';
+  if (isFishAudioHost(baseUrl) || isFishAudioModel(model)) return 'fish';
   if (/gemini/i.test(model) && /tts/i.test(model)) return 'gemini';
   if (/^(?:speech-\d|minimax)/i.test(model)) return 'minimax';
   return 'openai';
-}
-
-function isFishEndpoint(baseUrl: string): boolean {
-  try {
-    const host = new URL(baseUrl).hostname.toLowerCase();
-    return host === 'fish.audio' || host.endsWith('.fish.audio');
-  } catch {
-    return false;
-  }
 }
 
 /** Fish voice library links look like https://fish.audio/m/<model id>; accept the whole link too. */

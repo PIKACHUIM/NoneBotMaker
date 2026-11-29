@@ -30,6 +30,13 @@ describe('provider model discovery', () => {
     await expect(discoverProviderModels(provider, fetchMock as typeof fetch)).resolves.toEqual(['gpt-4o']);
   });
 
+  it('returns the Fish Audio TTS engines without calling the unsupported /models endpoint', async () => {
+    const fetchMock = vi.fn();
+    await expect(discoverProviderModels({ ...provider, baseUrl: 'https://api.fish.audio' }, fetchMock as typeof fetch))
+      .resolves.toEqual(['s1', 's2-pro', 's2.1-pro', 's2.1-pro-free', 'drama-3', 's3-pro']);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('appends /v1 when the base URL has no path', async () => {
     const fetchMock = vi.fn(async (input: URL | RequestInfo) => {
       expect(String(input)).toBe('https://api.example.com/v1/models');

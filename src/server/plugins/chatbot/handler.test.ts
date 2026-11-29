@@ -1107,6 +1107,32 @@ describe('createChatbotHandler', () => {
     expect(JSON.stringify(writtenLogs.mock.calls)).not.toContain('Uint8Array');
   });
 
+  it('routes authorized TTS through the dedicated voice provider', async () => {
+    let round = 0;
+    const speechProvider: ProviderRecord = {
+      ...provider, id: 'speech-provider', name: 'Fish Audio', baseUrl: 'https://speech.example/v1', apiKey: 'speech-secret',
+    };
+    const applicationFetch = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith('/tts')) return new Response(new Uint8Array([0x49, 0x44, 0x33, 0, 0]), { headers: { 'content-type': 'audio/mpeg' } });
+      return Response.json({ choices: [{ message: ++round === 1 ? { content: '', tool_calls: [{ id: 'tts', type: 'function', function: { name: 'chat_tts', arguments: '{"text":"hello"}' } }] } : { content: 'already spoken' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } });
+    });
+    const sendMedia = vi.fn(async () => undefined);
+    const setState = vi.fn(async () => undefined);
+    const { deps } = dependencies({
+      fetch: applicationFetch, sendMedia, setState, logRecord: 'true',
+      findProvider: vi.fn(async (id) => id === speechProvider.id ? speechProvider : provider),
+      findPrice: vi.fn(async (model, unit) => ({ id: unit!, name: model, model, unit: unit!, currency: 'USD' as const, enabled: true, inputCostPerMillion: unit === 'characters' ? 10 : 1, outputCostPerMillion: 2, createdAt: '', updatedAt: '' })),
+    });
+    await createChatbotHandler(deps)({ ...account, pluginConfig: {
+      voice_model: 's2.1-pro', voice_provider_id: 'speech-provider', voice_protocol: 'fish', voice_id: '933563129e564b19a115bedd57b7406a',
+    } }, message({ text: '请用语音回复' }));
+    const call = applicationFetch.mock.calls.find(([url]) => String(url).endsWith('/tts'))!;
+    expect(String(call[0])).toBe('https://speech.example/v1/tts');
+    expect(new Headers(call[1]?.headers).get('model')).toBe('s2.1-pro');
+    expect(JSON.parse(String(call[1]?.body))).toMatchObject({ reference_id: '933563129e564b19a115bedd57b7406a' });
+    expect(sendMedia).toHaveBeenCalledOnce();
+  });
+
   it('does not expose TTS without persistent voice-send limits', async () => {
     const { deps, fetch } = dependencies({ sendMedia: vi.fn(async () => undefined), findProvider: vi.fn(async () => ({ ...provider, mediaCapabilities: ['speech' as const] })),
       findPrice: vi.fn(async (_model, unit) => ({ id: 'speech-price', name: 'Speech', model: 'tts-1', unit: unit!, currency: 'USD' as const, enabled: true, inputCostPerMillion: 10, outputCostPerMillion: 2, createdAt: '', updatedAt: '' })) });
