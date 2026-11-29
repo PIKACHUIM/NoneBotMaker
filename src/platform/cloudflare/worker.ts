@@ -59,7 +59,8 @@ export default {
     }
     const isApplicationPath = url.pathname.startsWith('/api/') || url.pathname.startsWith('/webhook/');
     if (isApplicationPath || !env.ASSETS) {
-      const response = await app.fetch(request, bindings);
+      // 必须把 ExecutionContext 传进去，webhook 才能在 ACK 之后用 waitUntil 继续后台处理。
+      const response = await app.fetch(request, bindings, context as unknown as Parameters<typeof app.fetch>[2]);
       // 任何 POST 都留痕：QQ 回调地址写错时也能看到它到底打到了哪里。
       if (request.method === 'POST' && !url.pathname.startsWith('/api/') && context) {
         context.waitUntil(recordInboundPost(bindings, url.pathname, response.status, request));
