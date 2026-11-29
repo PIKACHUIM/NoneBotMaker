@@ -1125,9 +1125,9 @@ export class QQGatewayDurableObject {
   }
 
   private async knownAccountIds(): Promise<string[]> {
+    // 只认共享实例自己的账号表：旧的分账号实例残留 accountId，若继续回连会重复收消息。
     const stored = await this.state.storage.get<string[]>('accountIds') ?? [];
-    const legacy = await this.state.storage.get<string>('accountId');
-    return [...new Set([...stored, ...this.connections.keys(), ...(typeof legacy === 'string' && legacy ? [legacy] : [])])].slice(0, 20);
+    return [...new Set([...stored, ...this.connections.keys()])].slice(0, 20);
   }
 
   private async rememberAccount(accountId: string): Promise<void> {
