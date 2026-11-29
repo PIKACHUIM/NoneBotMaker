@@ -3,7 +3,7 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { describe, expect, it, vi } from 'vitest';
 import type { D1DatabaseLike, D1StatementLike, GroupRecord, KVNamespaceLike, RuntimeBindings } from '../../../shared/types';
 import { createPersistentChatbotStores, createStoredChatbotHandler } from './runtime';
-import { resolveGroupConfig } from './policies';
+import { resolveGroupConfig, loadPolicyLayers } from './policies';
 import { createRepository } from '../../storage/repository';
 import { encryptSecrets } from '../../storage/secrets';
 import { sendQQMedia } from '../../protocols/qq/api';
@@ -49,10 +49,10 @@ function memoryKV() {
   return { kv, values };
 }
 
-async function seedPolicies(records: ReturnType<typeof createRepository>, overrides: { dialog?: Record<string, unknown>; voice?: Record<string, unknown>; toolIds?: string[] } = {}) {
+async function seedPolicies(records: ReturnType<typeof createRepository>, overrides: { dialog?: Record<string, unknown>; voice?: Record<string, unknown>; voicePolicyId?: string; toolIds?: string[] } = {}) {
   const common = { name: 'Test policy', description: '', enabled: true, createdAt: '', updatedAt: '' };
-  await records.put('policies', { ...common, id: 'test-identity', type: 'identity', providerId: 'provider-1', model: 'test-model',
-    systemPrompt: '', persona: '', skillIds: [], mcpIds: [], ruleIds: [], toolIds: overrides.toolIds ?? [], config: {} });
+  await records.put('policies', { ...common, id: 'test-identity', type: 'identity', providerId: 'provider-1', voicePolicyId: overrides.voicePolicyId,
+    model: 'test-model', systemPrompt: '', persona: '', skillIds: [], mcpIds: [], ruleIds: [], toolIds: overrides.toolIds ?? [], config: {} });
   await records.put('policies', { ...common, id: 'test-dialog', type: 'dialog', config: overrides.dialog ?? {} });
   if (overrides.voice) await records.put('policies', { ...common, id: 'test-voice', type: 'voice', config: overrides.voice });
 }
@@ -308,6 +308,19 @@ describe('persistent chatbot cost accounting', () => {
       },
     }, {});
     expect(config).toMatchObject({ voice_model: 's2.1-pro', voice_provider_id: 'speech-1' });
+  });
+
+  it('inherits the identity default voice policy unless the conversation selects one', async () => {
+    const { kv } = memoryKV();
+    const bindings: RuntimeBindings = { KV: kv, SYS_SECRET: 'test-sys-secret' };
+    const records = createRepository(bindings);
+    await seedPolicies(records, { voice: { voice_model: 's2.1-pro' }, voicePolicyId: 'test-voice' });
+    const inherited = await loadPolicyLayers(records, { identityPolicyId: 'test-identity', voicePolicyId: '' });
+    expect(inherited.voice?.id).toBe('test-voice');
+
+    await records.put('policies', { id: 'test-voice-override', type: 'voice', name: 'Override', description: '', enabled: true, config: { voice_model: 's1' }, createdAt: '', updatedAt: '' });
+    const overridden = await loadPolicyLayers(records, { identityPolicyId: 'test-identity', voicePolicyId: 'test-voice-override' });
+    expect(overridden.voice?.id).toBe('test-voice-override');
   });
 
   it('expires context envelopes even when a BLOB provider does not support TTL', async () => {

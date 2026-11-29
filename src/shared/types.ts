@@ -171,6 +171,8 @@ export interface PolicyRecord {
   /** Identity policies: default persona/provider/model. Voice policies: optional dedicated speech provider. */
   persona?: string;
   providerId?: string;
+  /** Identity policies only: default voice policy inherited by conversations. */
+  voicePolicyId?: string;
   model?: string;
   systemPrompt?: string;
   reasoningEffort?: ReasoningEffort;

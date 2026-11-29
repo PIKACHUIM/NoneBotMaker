@@ -14,20 +14,30 @@ const POLICY_FIELDS: Array<[PolicyType, 'identityPolicyId' | 'dialogPolicyId' | 
 /** Policy ids as read from a stored conversation record. */
 export type PolicySelection = Record<string, unknown>;
 
+async function loadPolicy(records: RecordRepository, type: PolicyType, id: string): Promise<PolicyRecord | null> {
+  if (!id) return null;
+  const record = await records.get('policies', id);
+  if (!record || record.type !== type || record.enabled === false) return null;
+  return record as unknown as PolicyRecord;
+}
+
 /** Loads the enabled capability policies referenced by one conversation. */
 export async function loadPolicyLayers(records: RecordRepository, group: PolicySelection): Promise<GroupPolicyLayers> {
-  const loaded = await Promise.all(POLICY_FIELDS.map(async ([type, key]) => {
-    const id = typeof group[key] === 'string' ? group[key] : '';
-    if (!id) return null;
-    const record = await records.get('policies', id);
-    if (!record || record.type !== type || record.enabled === false) return null;
-    return record as unknown as PolicyRecord;
-  }));
+  const id = (key: string) => typeof group[key] === 'string' ? group[key] as string : '';
+  const identity = await loadPolicy(records, 'identity', id('identityPolicyId'));
+  // A conversation may pick its own voice policy; otherwise it inherits the identity default.
+  const [dialog, voice, memory, cost] = await Promise.all([
+    loadPolicy(records, 'dialog', id('dialogPolicyId')),
+    loadPolicy(records, 'voice', id('voicePolicyId') || identity?.voicePolicyId || ''),
+    loadPolicy(records, 'memory', id('memoryPolicyId')),
+    loadPolicy(records, 'cost', id('costPolicyId')),
+  ]);
   const layers: GroupPolicyLayers = {};
-  POLICY_FIELDS.forEach(([type], index) => {
-    const policy = loaded[index];
-    if (policy) layers[type] = policy;
-  });
+  if (identity) layers.identity = identity;
+  if (dialog) layers.dialog = dialog;
+  if (voice) layers.voice = voice;
+  if (memory) layers.memory = memory;
+  if (cost) layers.cost = cost;
   return layers;
 }
 

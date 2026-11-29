@@ -597,6 +597,20 @@ describe('capability policies', () => {
     expect(voice).toMatchObject({ type: 'voice', providerId: 'provider-1', config: { voice_model: 's2.1-pro', voice_protocol: 'fish' } });
   });
 
+  it('lets an identity policy reference a default voice policy', async () => {
+    const setup = configuredApp();
+    const voice = (await json(await writeRequest(setup, '/policies', {
+      type: 'voice', name: 'Speech', config: { voice_model: 's2.1-pro' },
+    }))).data as JsonObject;
+    const identity = (await json(await writeRequest(setup, '/policies', {
+      type: 'identity', name: 'Identity', providerId: 'provider-1', voicePolicyId: voice.id, config: {},
+    }))).data as JsonObject;
+    expect(identity).toMatchObject({ providerId: 'provider-1', voicePolicyId: voice.id });
+
+    expect((await writeRequest(setup, '/policies', { type: 'identity', name: 'Bad', voicePolicyId: 'missing' })).status).toBe(400);
+    expect((await setup.app.request(`/policies/${voice.id}`, { method: 'DELETE' }, setup.bindings)).status).toBe(409);
+  });
+
   it('applies referenced policies to conversation settings and blocks deleting policies in use', async () => {
     const setup = configuredApp({ bridge_max_message_chars: 1200, bridge_mode: 'reserved', agent_temperature: 0.2 });
     const identity = (await json(await writeRequest(setup, '/policies', {

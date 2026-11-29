@@ -1774,6 +1774,8 @@ function GroupsPage({ groups, accounts, providers, policies, tools, libraries, o
   const provider = providers.find((item) => item.id === (overrideProviderId || identityPolicy?.providerId));
   const dialogPolicyId = Form.useWatch('dialogPolicyId', { form, preserve: true }) as string | undefined;
   const voicePolicyId = Form.useWatch('voicePolicyId', { form, preserve: true }) as string | undefined;
+  const inheritedVoicePolicyId = identityPolicy?.voicePolicyId ?? '';
+  const inheritedVoicePolicy = policies.find((item) => item.id === inheritedVoicePolicyId && item.type === 'voice' && item.enabled);
   const memoryPolicyId = Form.useWatch('memoryPolicyId', { form, preserve: true }) as string | undefined;
   const costPolicyId = Form.useWatch('costPolicyId', { form, preserve: true }) as string | undefined;
   const approvalMode = Form.useWatch('toolApprovalMode', { form, preserve: true }) as GroupRecord['toolApprovalMode'];
@@ -1865,10 +1867,11 @@ function GroupsPage({ groups, accounts, providers, policies, tools, libraries, o
       return <span className="model-cell">{resolved || tr('未配置')}<small>{providers.find((item) => item.id === effectiveProviderId)?.name ?? ''}</small></span>;
     } },
     { title: tr('策略'), key: 'policies', render: (_, row) => {
+      const identity = policies.find((item) => item.type === 'identity' && item.id === row.identityPolicyId);
       const names = [
         policyName(policies, 'identity', row.identityPolicyId),
         policyName(policies, 'dialog', row.dialogPolicyId),
-        policyName(policies, 'voice', row.voicePolicyId),
+        policyName(policies, 'voice', row.voicePolicyId || identity?.voicePolicyId || ''),
         policyName(policies, 'cost', row.costPolicyId),
         policyName(policies, 'memory', row.memoryPolicyId),
       ].filter(Boolean);
@@ -1922,7 +1925,7 @@ function GroupsPage({ groups, accounts, providers, policies, tools, libraries, o
         <div className="policy-select-list">
           <PolicySelectCard type="identity" name="identityPolicyId" required policies={policies} value={identityPolicyId} options={policyOptions('identity')} detail={identityPolicy ? `${providers.find((item) => item.id === identityPolicy.providerId)?.name ?? tr('未配置')} · ${identityPolicy.model || tr('未配置')}` : tr('选择后显示模型来源')} href="#/admin/identities" />
           <PolicySelectCard type="dialog" name="dialogPolicyId" required policies={policies} value={dialogPolicyId} options={policyOptions('dialog')} detail={policies.find((item) => item.id === dialogPolicyId)?.config.agent_max_rounds !== undefined ? `${tr('工具调用轮数上限')}：${policies.find((item) => item.id === dialogPolicyId)?.config.agent_max_rounds}` : tr('选择后显示回复方式')} href="#/admin/dialogs" />
-          <PolicySelectCard type="voice" name="voicePolicyId" policies={policies} value={voicePolicyId} options={policyOptions('voice')} detail={voicePolicyId ? String(policies.find((item) => item.id === voicePolicyId)?.config.voice_model || tr('未配置语音模型')) : tr('关闭，不会调用语音合成')} href="#/admin/voices" />
+          <PolicySelectCard type="voice" name="voicePolicyId" policies={policies} value={voicePolicyId} options={policyOptions('voice')} detail={voicePolicyId ? String(policies.find((item) => item.id === voicePolicyId)?.config.voice_model || tr('未配置语音模型')) : inheritedVoicePolicy ? `${tr('继承身份策略')}：${inheritedVoicePolicy.name}` : tr('关闭，不会调用语音合成')} href="#/admin/voices" />
           <PolicySelectCard type="cost" name="costPolicyId" policies={policies} value={costPolicyId} options={policyOptions('cost')} detail={costPolicyId ? tr('预算来自费用策略') : tr('未选：不限额；注意可能产生费用')} href="#/admin/budgets" />
           <PolicySelectCard type="memory" name="memoryPolicyId" policies={policies} value={memoryPolicyId} options={policyOptions('memory')} detail={memoryPolicyId ? policies.find((item) => item.id === memoryPolicyId)?.config.memory_enabled === false ? tr('所选策略已关闭会话记忆') : tr('记忆模式来自所选策略') : tr('未选：关闭会话记忆')} href="#/admin/memory-policies" />
         </div>
@@ -1980,7 +1983,7 @@ function GroupsPage({ groups, accounts, providers, policies, tools, libraries, o
           <section>
             <strong>{tr('当前表单选择（保存后才生效）')}</strong>
             <div className="summary-line"><span>{tr('人设 / 模型')}</span><span>{identityPolicy?.name ?? tr('未选择身份策略')} · {overrideModel && overrideProviderId ? `${provider?.name ?? overrideProviderId} / ${overrideModel} (${tr('本群覆盖')})` : `${providers.find((item) => item.id === identityPolicy?.providerId)?.name ?? tr('未配置')} / ${identityPolicy?.model || tr('未配置')} (${tr('身份策略')})`}</span></div>
-            <div className="summary-line"><span>{tr('对话 / 语音')}</span><span>{policyName(policies, 'dialog', dialogPolicyId) || tr('未选择')} · {policyName(policies, 'voice', voicePolicyId) || tr('关闭')}</span></div>
+            <div className="summary-line"><span>{tr('对话 / 语音')}</span><span>{policyName(policies, 'dialog', dialogPolicyId) || tr('未选择')} · {policyName(policies, 'voice', voicePolicyId || inheritedVoicePolicyId) || tr('关闭')}</span></div>
             <div className="summary-line"><span>{tr('费用 / 记忆')}</span><span>{policyName(policies, 'cost', costPolicyId) || tr('不限额')} · {policyName(policies, 'memory', memoryPolicyId) || tr('关闭')}</span></div>
           </section>
         </div>
@@ -2065,6 +2068,7 @@ function PolicyPanel({ type, data, providers, libraries, tools = [], onRefresh, 
   const [saving, setSaving] = useState(false);
   const fields = useMemo(() => policyFields(type), [type]);
   const rows = data.filter((item) => item.type === type);
+  const voicePolicies = data.filter((item) => item.type === 'voice' && item.enabled);
   const editing = rows.find((item) => item.id === drawer.editingId);
   const isIdentity = type === 'identity';
   const providerId = (Form.useWatch('providerId', { form, preserve: true }) as string | undefined) || editing?.providerId;
@@ -2077,6 +2081,7 @@ function PolicyPanel({ type, data, providers, libraries, tools = [], onRefresh, 
       description: editing?.description ?? '',
       enabled: editing?.enabled ?? true,
       providerId: editing?.providerId || undefined,
+      voicePolicyId: editing?.voicePolicyId || undefined,
       model: editing?.model || undefined,
       reasoningEffort: editing?.reasoningEffort ?? 'default',
       persona: editing?.persona ?? '',
@@ -2099,6 +2104,7 @@ function PolicyPanel({ type, data, providers, libraries, tools = [], onRefresh, 
         config: type === 'cost' || type === 'memory' ? values.config as JsonObject : { ...(editing?.config ?? {}), ...normalizeFieldValues(fields, values.config as JsonObject) },
         ...(isIdentity ? {
           providerId: String(values.providerId ?? ''),
+          voicePolicyId: String(values.voicePolicyId ?? ''),
           model: String(values.model ?? ''),
           persona: String(values.persona ?? ''), systemPrompt: String(values.systemPrompt ?? ''),
           reasoningEffort: values.reasoningEffort as PolicyRecord['reasoningEffort'],
@@ -2129,6 +2135,7 @@ function PolicyPanel({ type, data, providers, libraries, tools = [], onRefresh, 
             <Form.Item name="providerId" label={tr('AI供应商')}><Select allowClear placeholder={tr('沿用插件默认')} options={providers.filter((item) => item.enabled).map((item) => ({ label: item.name, value: item.id }))} /></Form.Item>
             <Form.Item name="model" label={tr('模型')}><AutoComplete options={provider?.models.map((model) => ({ label: model, value: model })) ?? []} placeholder={tr('选择或输入模型 ID')} filterOption /></Form.Item>
           </div>
+          <Form.Item name="voicePolicyId" label={tr('默认语音策略')} extra={tr('会话未单独选择语音策略时继承此默认值。')}><Select allowClear placeholder={tr('不继承')} options={voicePolicies.map((item) => ({ label: item.name, value: item.id }))} /></Form.Item>
           <Form.Item name="reasoningEffort" label={tr('思考强度')} extra={tr('模型默认不发送思考强度参数，适用于不支持该参数的模型。')}><Select options={[{ label: tr('模型默认'), value: 'default' }, { label: tr('低 / low'), value: 'low' }, { label: tr('中 / medium'), value: 'medium' }, { label: tr('高 / high'), value: 'high' }]} /></Form.Item>
           <Form.Item name="persona" label={tr('默认人设')} extra={tr('描述身份、语气和风格；使用 /role 角色卡时由角色卡代替，避免两份人设叠加。')}><Input.TextArea rows={4} /></Form.Item>
           <Form.Item name="systemPrompt" label={tr('基础系统规则')} extra={tr('写不随角色变化的约束；群专属规则只追加，不能覆盖此处。')}><Input.TextArea rows={4} /></Form.Item>

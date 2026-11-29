@@ -253,6 +253,7 @@ function normalizedRecord(kind: RecordKind, data: JsonObject, id: string, create
         ...base,
         persona: stringField(data, 'persona', ''),
         providerId: stringField(data, 'providerId', ''),
+        voicePolicyId: stringField(data, 'voicePolicyId', ''),
         model: stringField(data, 'model', ''),
         systemPrompt: stringField(data, 'systemPrompt', ''),
         reasoningEffort,
@@ -703,6 +704,10 @@ async function assertReferences(repository: RecordRepository, kind: RecordKind, 
     }
   } else if (kind === 'policies' && record.type === 'identity') {
     if (record.providerId) await requireRecord('providers', record.providerId as string);
+    if (record.voicePolicyId) {
+      const voice = await repository.get('policies', record.voicePolicyId as string);
+      if (!voice || voice.type !== 'voice' || voice.enabled !== true) throw new ApiError(400, 'invalid_voicePolicyId');
+    }
     for (const id of record.skillIds as string[] ?? []) await requireRecord('skills', id);
     for (const id of record.mcpIds as string[] ?? []) await requireRecord('mcps', id);
     for (const id of record.ruleIds as string[] ?? []) await requireRecord('rules', id);
@@ -739,7 +744,10 @@ async function assertNotReferenced(repository: RecordRepository, kind: RecordKin
   if (kind === 'mcps') checks.push(['groups', 'mcpIds', id], ['policies', 'mcpIds', id]);
   if (kind === 'rules') checks.push(['groups', 'ruleIds', id], ['policies', 'ruleIds', id]);
   if (kind === 'tools') checks.push(['policies', 'toolIds', id]);
-  if (kind === 'policies') checks.push(...GROUP_POLICY_FIELDS.map(([field]) => ['groups', field, id] as [RecordKind, string, string]));
+  if (kind === 'policies') {
+    checks.push(...GROUP_POLICY_FIELDS.map(([field]) => ['groups', field, id] as [RecordKind, string, string]));
+    checks.push(['policies', 'voicePolicyId', id]);
+  }
   for (const [relatedKind, field, target] of checks) {
     const records = await repository.list(relatedKind);
     if (records.some((record) => Array.isArray(record[field])
