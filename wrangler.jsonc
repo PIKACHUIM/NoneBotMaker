@@ -64,9 +64,9 @@
     }
   ],
   "vars": {
-    // webhook：QQ 主动回调，Durable Object 只在收消息时短暂唤醒，不产生常驻时长计费。
-    // 改成 websocket 会让共享 DO 全天保持出站连接，持续计入 GB-s。
-    "API_METHOD": "webhook",
+    // websocket：每个账号一条常驻出站连接，连续计入 Durable Object 时长（128MB）。
+    // webhook：QQ 主动回调，DO 只在收消息时短暂唤醒；切换到 webhook 前必须先配好 QQ 回调地址。
+    "API_METHOD": "websocket",
     "LOG_RECORD": "true"
   }
 }
