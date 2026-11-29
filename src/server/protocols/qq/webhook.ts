@@ -209,6 +209,17 @@ export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
     return processing.catch((error: unknown) => { recent.delete(key); throw error; });
   }
 
+  /** 兜底：回调地址多写/漏写斜杠时也要留下痕迹，否则只会静默 404。 */
+  router.all('/webhook/qq/*', async (context) => {
+    await trace(context.env ?? {}, {
+      event: 'miss',
+      path: new URL(context.req.url).pathname,
+      method: context.req.method,
+      appId: context.req.header('X-Bot-Appid') ?? '(none)',
+    }, true);
+    return context.json({ error: 'not_found' }, 404);
+  });
+
   return router;
 }
 
