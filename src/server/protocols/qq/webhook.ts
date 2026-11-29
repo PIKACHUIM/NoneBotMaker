@@ -26,6 +26,18 @@ export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
     await recordWebhookEvent(bindings, details);
   }
 
+  /** 浏览器可直接打开的自检入口：只证明域名→Worker 这段链路通，不参与 QQ 业务。 */
+  router.get('/webhook/qq', async (context) => {
+    const bindings = context.env ?? {};
+    await trace(bindings, {
+      event: 'probe',
+      method: bindings.API_METHOD ?? 'webhook',
+      ua: (context.req.header('user-agent') ?? '').slice(0, 60),
+      colo: (context.req.raw as { cf?: { colo?: string } }).cf?.colo ?? '',
+    }, true);
+    return context.json({ ok: true, endpoint: 'qq-webhook', method: bindings.API_METHOD ?? 'webhook' });
+  });
+
   router.post('/webhook/qq', async (context) => {
     const bindings = context.env ?? {};
     const method = bindings.API_METHOD ?? 'webhook';
