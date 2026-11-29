@@ -130,4 +130,21 @@ describe('QQ webhook', () => {
     expect(await response.json()).toEqual({ op: 12 });
     expect(handleMessage).not.toHaveBeenCalled();
   });
+
+  it('processes inline when the Durable Object spending cap blocks the queue', async () => {
+    const appSecret = 'canonical-secret';
+    const handleMessage = vi.fn(async () => undefined);
+    const router = createQQWebhookRouter({ resolveAccount: async () => ({ ...account, appSecret }), handleMessage, now: () => 2_000_000 });
+    const body = JSON.stringify({ op: 0, t: 'C2C_MESSAGE_CREATE', id: 'e', d: { id: 'm', author: { user_openid: 'user' }, content: 'hello' } });
+    const headers = {
+      'content-type': 'application/json', 'X-Bot-Appid': account.appId,
+      'X-Signature-Timestamp': '2000', 'X-Signature-Ed25519': await signWebhookChallenge(appSecret, '2000', body),
+    };
+    const fetch = vi.fn(async () => new Response("Exceeded the account's spending cap for Durable Objects.", { status: 500 }));
+    const bindings = { PLATFORM: 'cloudflare', QQ_GATEWAY_SESSIONS: { idFromName: (name: string) => name, get: () => ({ fetch }) } };
+    const response = await router.request('/webhook/qq', { method: 'POST', headers, body }, bindings);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ op: 12 });
+    expect(handleMessage).toHaveBeenCalledOnce();
+  });
 });

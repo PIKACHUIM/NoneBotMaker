@@ -87,6 +87,7 @@ export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
         return context.json({ error: 'invalid callback' }, 400);
       }
       const signature = await signWebhookChallenge(appSecret, challenge.event_ts, challenge.plain_token);
+      await recordWebhookEvent(bindings, { event: 'challenge', appId });
       return context.json({ plain_token: challenge.plain_token, signature });
     }
 
@@ -110,28 +111,58 @@ export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
           idFromName(name: string): unknown;
           get(id: unknown): { fetch(request: Request): Promise<Response> };
         } | undefined;
-        if (!namespace) return context.json({ error: 'queue_unavailable' }, 503);
-        const response = await namespace.get(namespace.idFromName(QQ_GATEWAY_OBJECT_NAME)).fetch(new Request('https://qq-gateway.internal/enqueue', {
-          method: 'POST', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ accountId: account.account.id, message }),
-          signal: AbortSignal.timeout(5_000),
-        }));
-        if (!response.ok) return context.json({ error: 'queue_unavailable' }, 503);
-      } else {
-        for (const [key, entry] of recent) if (now() - entry.at > 10 * 60_000) recent.delete(key);
-        const key = `${account.account.id}:${message.eventId ?? message.id}`;
-        const previous = recent.get(key);
-        if (previous) await previous.processing;
-        else {
-          if (recent.size >= 2000) return context.json({ error: 'queue_full' }, 503);
-          const processing = dependencies.handleMessage(account, message, bindings);
-          recent.set(key, { at: now(), processing });
-          try { await processing; } catch (error) { recent.delete(key); throw error; }
+        let queued = false;
+        let capHit = false;
+        let queueError = namespace ? '' : 'queue_binding_missing';
+        if (namespace) {
+          try {
+            const response = await namespace.get(namespace.idFromName(QQ_GATEWAY_OBJECT_NAME)).fetch(new Request('https://qq-gateway.internal/enqueue', {
+              method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ accountId: account.account.id, message }),
+              signal: AbortSignal.timeout(5_000),
+            }));
+            queued = response.ok;
+            if (!queued) {
+              const body = await response.text().catch(() => '');
+              queueError = `http_${response.status}`;
+              // 消费上限打满是账号级状态，重试不会恢复；其余失败仍然让 QQ 重投。
+              capHit = /spending cap/i.test(body);
+            }
+          } catch (error) {
+            queueError = error instanceof Error ? error.message : 'queue_unreachable';
+            capHit = /spending cap/i.test(queueError);
+          }
         }
+        if (!queued && capHit) {
+          // DO 被消费上限挡住时不能静默丢消息：先 ACK，再在 Worker 内用 D1 存储处理。
+          const processing = processInline(account, message, bindings);
+          await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, queued: false, fallback: 'inline', error: queueError });
+          try { context.executionCtx.waitUntil(processing.catch(() => undefined)); }
+          catch { await processing.catch(() => undefined); }
+          return context.json(ACK);
+        }
+        if (!queued) {
+          await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, queued: false, error: queueError });
+          return context.json({ error: 'queue_unavailable' }, 503);
+        }
+        await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, queued: true });
+      } else {
+        await processInline(account, message, bindings);
       }
     }
     return context.json(ACK);
   });
+
+  function processInline(account: QQAccountContext, message: QQGroupMessage, bindings: RuntimeBindings): Promise<void> {
+    for (const [key, entry] of recent) if (now() - entry.at > 10 * 60_000) recent.delete(key);
+    const key = `${account.account.id}:${message.eventId ?? message.id}`;
+    const previous = recent.get(key);
+    if (previous) return previous.processing;
+    if (recent.size >= 2000) throw new Error('QQ webhook deduplication capacity reached.');
+    const processing = dependencies.handleMessage(account, message, bindings);
+    recent.set(key, { at: now(), processing });
+    return processing.catch((error: unknown) => { recent.delete(key); throw error; });
+  }
 
   return router;
 }
@@ -141,4 +172,16 @@ interface QQWebhookPayload {
   t?: string;
   id?: string;
   d?: unknown;
+}
+
+/** 只记录最近一次回调命中，用于确认 QQ 端是否真的把事件发到了这里。 */
+async function recordWebhookEvent(bindings: RuntimeBindings, details: Record<string, unknown>): Promise<void> {
+  const db = bindings.DB;
+  if (!db) return;
+  const at = new Date().toISOString();
+  const value = JSON.stringify({ ...details, updatedAt: at });
+  try {
+    await db.prepare('INSERT INTO records (kind, id, value, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(kind, id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
+      .bind('qq-webhook', 'last', value, at).run();
+  } catch { /* diagnostics are best effort */ }
 }
