@@ -187,8 +187,8 @@ export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
             () => recordWebhookEvent(bindings, { event: 'processed', appId: account.appId, account: account.account.id, group: groupId }),
             (error: unknown) => recordWebhookEvent(bindings, { event: 'failed', appId: account.appId, account: account.account.id, group: groupId, error: error instanceof Error ? error.message : String(error) }),
           );
-          try { context.executionCtx.waitUntil(outcome); }
-          catch { await outcome; }
+          // waitUntil 只有 30 秒，模型慢一点就被静默掐断；这里保持请求打开直到处理结束。
+          await outcome;
           return context.json(ACK);
         }
         if (!queued) {

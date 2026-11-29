@@ -868,6 +868,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
     let currentToolCallCount = 0;
     async function complete(messages: ChatMessage[], tools?: AgentTool[], status = 'model_completed'): Promise<ProviderChatResult> {
       if (!(await dependencies.isWithinCostLimits(group!, now()))) throw new Error('Model budget has been reached.');
+      await log('out', '', 'model_started', { model, providerId: provider!.id, messages: messages.length, tools: tools?.length ?? 0 });
       await publishActivity({ phase: 'thinking' });
       const completion = await completeOpenAICompatible(provider!, { model, messages, reasoningEffort,
         stream: configBoolean(config, 'agent_stream', false),
