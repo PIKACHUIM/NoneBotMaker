@@ -1,7 +1,7 @@
 import type { ProviderRecord } from '../../shared/types';
 import { boundedBytes, boundedText, geminiEndpoint, isMissingModelError, openAiEndpoint, publicHttpsUrl, safeFetch } from './chatbot/network';
 
-export type SpeechProtocol = 'openai' | 'gemini' | 'minimax';
+export type SpeechProtocol = 'openai' | 'gemini' | 'minimax' | 'fish';
 
 export interface SpeechRequest {
   model: string;
@@ -23,16 +23,34 @@ export interface SpeechResult {
 
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
 const MAX_INPUT_CHARS = 4096;
-const DEFAULT_VOICES: Record<SpeechProtocol, string> = { openai: 'alloy', gemini: 'Kore', minimax: 'male-qn-qingse' };
+const DEFAULT_VOICES: Record<SpeechProtocol, string> = { openai: 'alloy', gemini: 'Kore', minimax: 'male-qn-qingse', fish: '' };
+const AUDIO_CONTENT_TYPES = ['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'application/octet-stream'];
 /** Google renames TTS previews frequently; a model-id 404 falls through to a sibling. */
 const GEMINI_TTS_FALLBACKS = ['gemini-2.5-flash-preview-tts', 'gemini-2.5-pro-preview-tts', 'gemini-3.8-flash-tts', 'gemini-4-argon-tts'];
+/** Fish Audio model ids accepted by the `model` request header. */
+const FISH_TTS_MODELS = new Set(['s1', 's2-pro', 's2.1-pro', 's2.1-pro-free', 'drama-3', 's3-pro']);
 
-/** Picks the speech protocol from an explicit setting or the model naming convention. */
-export function speechProtocolFor(model: string, configured: unknown = 'auto'): SpeechProtocol {
-  if (configured === 'openai' || configured === 'gemini' || configured === 'minimax') return configured;
+/** Picks the speech protocol from an explicit setting, the provider host or the model naming convention. */
+export function speechProtocolFor(model: string, configured: unknown = 'auto', baseUrl = ''): SpeechProtocol {
+  if (configured === 'openai' || configured === 'gemini' || configured === 'minimax' || configured === 'fish') return configured;
+  if (isFishEndpoint(baseUrl) || FISH_TTS_MODELS.has(model.trim().toLowerCase())) return 'fish';
   if (/gemini/i.test(model) && /tts/i.test(model)) return 'gemini';
   if (/^(?:speech-\d|minimax)/i.test(model)) return 'minimax';
   return 'openai';
+}
+
+function isFishEndpoint(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === 'fish.audio' || host.endsWith('.fish.audio');
+  } catch {
+    return false;
+  }
+}
+
+/** Fish voice library links look like https://fish.audio/m/<model id>; accept the whole link too. */
+function fishVoiceId(voice: string): string {
+  return /^https?:\/\/(?:www\.)?fish\.audio\/m\/([\w-]+)/i.exec(voice)?.[1] ?? voice;
 }
 
 function decodeBase64(value: string): Uint8Array {
@@ -92,20 +110,46 @@ function audioResult(bytes: Uint8Array, inputCharacters: number, model: string):
   throw new Error('Speech provider returned invalid MP3 or WAV audio.');
 }
 
-async function openAiSpeech(provider: ProviderRecord, model: string, input: string, voice: string, speed: number, maxBytes: number, inputCharacters: number, fetchImpl: typeof fetch): Promise<SpeechResult> {
-  const response = await safeFetch(openAiEndpoint(provider.baseUrl, 'audio/speech'), {
-    method: 'POST',
-    headers: { authorization: `Bearer ${provider.apiKey}`, 'content-type': 'application/json', accept: 'audio/mpeg' },
-    body: JSON.stringify({ model, input, voice, speed, response_format: 'mp3' }),
-  }, fetchImpl);
+async function readSpeechAudio(response: Response, maxBytes: number, inputCharacters: number, model: string): Promise<SpeechResult> {
   const mime = (response.headers.get('content-type') ?? '').split(';')[0].toLowerCase();
-  if (!['audio/mpeg', 'audio/mp3', 'audio/wav', 'audio/x-wav', 'application/octet-stream'].includes(mime)) {
+  if (!AUDIO_CONTENT_TYPES.includes(mime)) {
     await response.body?.cancel();
     throw new Error('Speech provider did not return audio.');
   }
   const bytes = await boundedBytes(response, maxBytes);
   if (!bytes.length) throw new Error('Speech provider returned empty audio.');
   return audioResult(bytes, inputCharacters, model);
+}
+
+async function openAiSpeech(provider: ProviderRecord, model: string, input: string, voice: string, speed: number, maxBytes: number, inputCharacters: number, fetchImpl: typeof fetch): Promise<SpeechResult> {
+  const response = await safeFetch(openAiEndpoint(provider.baseUrl, 'audio/speech'), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${provider.apiKey}`, 'content-type': 'application/json', accept: 'audio/mpeg' },
+    body: JSON.stringify({ model, input, voice, speed, response_format: 'mp3' }),
+  }, fetchImpl);
+  return readSpeechAudio(response, maxBytes, inputCharacters, model);
+}
+
+/**
+ * Fish Audio keeps the model in the `model` request header and selects the
+ * voice-library model through `reference_id`. Empty voice falls back to Fish's
+ * built-in default voice; speed is limited to Fish's 0.5–2 range.
+ */
+async function fishSpeech(provider: ProviderRecord, model: string, input: string, voice: string, speed: number, maxBytes: number, inputCharacters: number, fetchImpl: typeof fetch): Promise<SpeechResult> {
+  const response = await safeFetch(openAiEndpoint(provider.baseUrl, 'tts'), {
+    method: 'POST',
+    headers: { authorization: `Bearer ${provider.apiKey}`, 'content-type': 'application/json', accept: 'audio/mpeg', model },
+    body: JSON.stringify({
+      text: input,
+      ...(voice ? { reference_id: voice } : {}),
+      format: 'mp3',
+      mp3_bitrate: 128,
+      prosody: { speed: Math.min(2, Math.max(0.5, speed)) },
+      normalize: true,
+      latency: 'normal',
+    }),
+  }, fetchImpl);
+  return readSpeechAudio(response, maxBytes, inputCharacters, model);
 }
 
 async function geminiSpeech(provider: ProviderRecord, model: string, input: string, voice: string, maxBytes: number, inputCharacters: number, fetchImpl: typeof fetch): Promise<SpeechResult> {
@@ -165,13 +209,15 @@ export async function createSpeech(
   if (url.search || url.hash) throw new Error('Speech provider URL cannot contain query parameters or a fragment.');
   const model = request.model.trim();
   const input = request.input.trim();
-  const protocol = speechProtocolFor(model, request.protocol);
-  const voice = request.voice?.trim() || DEFAULT_VOICES[protocol];
+  const protocol = speechProtocolFor(model, request.protocol, provider.baseUrl);
+  const voice = protocol === 'fish'
+    ? fishVoiceId(request.voice?.trim() ?? '')
+    : request.voice?.trim() || DEFAULT_VOICES[protocol];
   const speed = request.speed ?? 1;
   const maxTextChars = request.maxTextChars ?? MAX_INPUT_CHARS;
   const maxBytes = request.maxBytes ?? MAX_UPLOAD_BYTES;
   if (!model || model.length > 256 || !/^[\w./:-]+$/.test(model)) throw new Error('Invalid speech model.');
-  if (!voice || voice.length > 128 || !/^[\w-]+$/.test(voice)) throw new Error('Invalid speech voice.');
+  if (!voice ? protocol !== 'fish' : voice.length > 128 || !/^[\w-]+$/.test(voice)) throw new Error('Invalid speech voice.');
   if (!Number.isFinite(speed) || speed < 0.25 || speed > 4) throw new Error('Speech speed must be between 0.25 and 4.');
   if (!Number.isSafeInteger(maxTextChars) || maxTextChars < 1 || maxTextChars > MAX_INPUT_CHARS) throw new Error('Invalid speech text limit.');
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_UPLOAD_BYTES) throw new Error('Invalid speech media limit.');
@@ -189,6 +235,7 @@ export async function createSpeech(
     }
     throw lastError;
   }
+  if (protocol === 'fish') return fishSpeech(provider, model, input, voice, speed, maxBytes, inputCharacters, fetchImpl);
   return protocol === 'minimax'
     ? miniMaxSpeech(provider, model, input, voice, speed, maxBytes, inputCharacters, fetchImpl)
     : openAiSpeech(provider, model, input, voice, speed, maxBytes, inputCharacters, fetchImpl);

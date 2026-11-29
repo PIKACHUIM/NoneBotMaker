@@ -77,6 +77,44 @@ describe('AI API speech generation', () => {
     expect(JSON.parse(String(call[1]?.body))).toMatchObject({ model: 'speech-02-hd', text: '你好', voice_setting: { voice_id: 'male-qn-qingse' } });
   });
 
+  it('sends the Fish Audio model header and the voice-library model id', async () => {
+    const fetchImpl = mockFetch();
+    const result = await createSpeech(provider,
+      { model: 's2.1-pro', input: '你好', voice: '933563129e564b19a115bedd57b7406a', speed: 1.5, protocol: 'fish' }, fetchImpl);
+    expect(result).toMatchObject({ contentType: 'audio/mpeg', filename: 'speech.mp3', inputCharacters: 2 });
+    const call = fetchImpl.mock.calls.find(([url]) => String(url).endsWith('/tts'))!;
+    expect(String(call[0])).toBe('https://api.vendor.dev/v1/tts');
+    expect((call[1]?.headers as Record<string, string>).model).toBe('s2.1-pro');
+    expect(JSON.parse(String(call[1]?.body))).toEqual({
+      text: '你好',
+      reference_id: '933563129e564b19a115bedd57b7406a',
+      format: 'mp3',
+      mp3_bitrate: 128,
+      prosody: { speed: 1.5 },
+      normalize: true,
+      latency: 'normal',
+    });
+  });
+
+  it('detects Fish Audio from its endpoint and accepts a voice-library link', async () => {
+    const fetchImpl = mockFetch();
+    await createSpeech({ ...provider, baseUrl: 'https://api.fish.audio' },
+      { model: 's2.1-pro', input: 'hi', voice: 'https://fish.audio/m/933563129e564b19a115bedd57b7406a/' }, fetchImpl);
+    const call = fetchImpl.mock.calls.find(([url]) => String(url).endsWith('/tts'))!;
+    expect(String(call[0])).toBe('https://api.fish.audio/v1/tts');
+    expect(JSON.parse(String(call[1]?.body)).reference_id).toBe('933563129e564b19a115bedd57b7406a');
+  });
+
+  it('detects Fish Audio models on a relay, omits the default voice and clamps speed', async () => {
+    const fetchImpl = mockFetch();
+    await createSpeech(provider, { model: 's1', input: 'hi', speed: 4 }, fetchImpl);
+    const call = fetchImpl.mock.calls.find(([url]) => String(url).endsWith('/tts'))!;
+    expect((call[1]?.headers as Record<string, string>).model).toBe('s1');
+    const body = JSON.parse(String(call[1]?.body));
+    expect(body).not.toHaveProperty('reference_id');
+    expect(body.prosody).toEqual({ speed: 2 });
+  });
+
   it('honors an explicit speech protocol even when the model name looks like another vendor', async () => {
     const fetchImpl = mockFetch(() => Response.json({ data: { audio: '494433040000' }, base_resp: { status_code: 0 } }));
     const result = await createSpeech(provider, { model: 'custom-tts', input: 'hi', protocol: 'minimax' }, fetchImpl);

@@ -1533,12 +1533,12 @@ const chatbotDefinition: PluginDefinition = {
       'Stores optional long-term memory for this conversation without sharing across conversations.',
     ], { group: contextGroup, default: false, scope: 'memory' }),
     text('voice_model', ['语音合成模型', 'Speech model'], [
-      '使用本会话供应商的语音合成接口；留空不开放 chat_tts。支持 OpenAI /audio/speech、Gemini TTS 与 MiniMax t2a_v2。',
-      'Uses this conversation’s provider speech endpoint. Empty disables chat_tts. Supports OpenAI /audio/speech, Gemini TTS and MiniMax t2a_v2.',
+      '使用本会话供应商的语音合成接口；留空不开放 chat_tts。支持 OpenAI /audio/speech、Gemini TTS、MiniMax t2a_v2 与 Fish Audio /v1/tts（模型通过 model 请求头传递）。',
+      'Uses this conversation’s provider speech endpoint. Empty disables chat_tts. Supports OpenAI /audio/speech, Gemini TTS, MiniMax t2a_v2 and Fish Audio /v1/tts (the model travels in the model header).',
     ], { group: voiceGroup, default: '', scope: 'voice' }),
     text('voice_protocol', ['语音接口协议', 'Speech protocol'], [
-      'auto 根据模型名识别；也可强制指定 openai、gemini 或 minimax。',
-      'auto detects from the model name; you can also force openai, gemini or minimax.',
+      'auto 根据模型名或 Fish Audio 接口地址识别；也可强制指定 openai、gemini、minimax 或 fish。',
+      'auto detects from the model name or a Fish Audio endpoint; you can also force openai, gemini, minimax or fish.',
     ], {
       group: voiceGroup, default: 'auto', scope: 'voice',
       options: [
@@ -1546,15 +1546,16 @@ const chatbotDefinition: PluginDefinition = {
         { value: 'openai', label: { zh: 'OpenAI /audio/speech', en: 'OpenAI /audio/speech' } },
         { value: 'gemini', label: { zh: 'Gemini TTS', en: 'Gemini TTS' } },
         { value: 'minimax', label: { zh: 'MiniMax t2a_v2', en: 'MiniMax t2a_v2' } },
+        { value: 'fish', label: { zh: 'Fish Audio /v1/tts', en: 'Fish Audio /v1/tts' } },
       ],
     }),
     text('voice_id', ['语音音色', 'Voice'], [
-      '供应商支持的音色 ID；留空使用协议默认音色（OpenAI alloy、Gemini Kore、MiniMax male-qn-qingse）。',
-      'Provider-supported voice ID. Empty uses the protocol default (OpenAI alloy, Gemini Kore, MiniMax male-qn-qingse).',
+      '供应商支持的音色 ID；留空使用协议默认音色（OpenAI alloy、Gemini Kore、MiniMax male-qn-qingse）。Fish Audio 填声音库页面 fish.audio/m/ 后的音色模型 ID，留空使用 Fish 内置默认音色。',
+      'Provider-supported voice ID. Empty uses the protocol default (OpenAI alloy, Gemini Kore, MiniMax male-qn-qingse). For Fish Audio enter the voice model ID after fish.audio/m/; empty uses Fish’s built-in default voice.',
     ], { group: voiceGroup, default: '', scope: 'voice' }),
     number('voice_speed', ['语音语速', 'Speech speed'], [
-      '语音合成速度，0.25–4；实际支持范围以供应商接口为准。',
-      'Speech speed from 0.25 to 4; actual support depends on the provider.',
+      '语音合成速度，0.25–4；实际支持范围以供应商接口为准（Fish Audio 限制在 0.5–2）。',
+      'Speech speed from 0.25 to 4; actual support depends on the provider (Fish Audio clamps to 0.5–2).',
     ], { group: voiceGroup, default: 1, min: 0.25, max: 4, step: 0.05, scope: 'voice' }),
     number('voice_max_text_chars', ['语音文本上限', 'Speech text limit'], [
       '单次语音合成的最大字符数，1–4096。',
