@@ -403,7 +403,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
       if (!dependencies.conversationLogs) throw new Error('Conversation logging is enabled but no logger is configured.');
       const at = now();
       const record: ConversationLog = {
-        id: crypto.randomUUID(), accountId: account.account.id, groupId: group!.id, groupExternalId: message.groupId,
+        id: crypto.randomUUID(), accountId: account.account.id, groupId: group?.id ?? message.groupId, groupExternalId: message.groupId,
         pluginId: account.account.pluginId, pluginType: CHATBOT_PLUGIN_TYPE, eventId: 'eventId' in incoming && typeof incoming.eventId === 'string' ? incoming.eventId : message.eventId,
         userId: incoming.userId, direction, content: String(sanitize(content, secrets)),
         createdAt: at, expiresAt: at + LOG_RETENTION_DAYS * 86_400_000,
