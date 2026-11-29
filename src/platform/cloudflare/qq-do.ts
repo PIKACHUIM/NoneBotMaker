@@ -100,6 +100,7 @@ export interface QQGatewayDurableObjectOptions {
 let lastSessionSyncAt = 0;
 let lastSessionSyncMode: 'webhook' | 'websocket' | undefined;
 let sessionSync: Promise<void> | undefined;
+let lastSyncErrorAt = 0;
 
 export async function ensureQQGatewaySessions(bindings: RuntimeBindings): Promise<void> {
   const method = bindings.API_METHOD ?? 'webhook';
@@ -112,7 +113,15 @@ export async function ensureQQGatewaySessions(bindings: RuntimeBindings): Promis
   const now = Date.now();
   if (lastSessionSyncMode === method && (method === 'webhook' || now - lastSessionSyncAt < 60_000)) return;
   if (sessionSync) return sessionSync;
-  sessionSync = method === 'websocket' ? startConfiguredAccounts(bindings) : stopConfiguredAccounts(bindings);
+  sessionSync = (method === 'websocket' ? startConfiguredAccounts(bindings) : stopConfiguredAccounts(bindings))
+    .catch(async (error: unknown) => {
+      // 失败时每 5 分钟最多记一条，避免消费上限期间刷 D1。
+      if (Date.now() - lastSyncErrorAt > 5 * 60_000) {
+        lastSyncErrorAt = Date.now();
+        await recordGatewaySync(bindings, `error:${errorMessage(error)}`, [], []);
+      }
+      throw error;
+    });
   try {
     await sessionSync;
     lastSessionSyncMode = method;
