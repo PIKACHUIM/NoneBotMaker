@@ -811,7 +811,7 @@ describe('createChatbotHandler', () => {
     await createChatbotHandler(deps)(account, message());
 
     const entries = writtenLogs.mock.calls.flatMap(([records]) => records);
-    expect(entries.map((entry) => entry.status)).toEqual(['received', 'model_completed', 'completed', 'sent']);
+    expect(entries.map((entry) => entry.status)).toEqual(['received', 'model_started', 'model_completed', 'completed', 'sent']);
     expect(entries.filter((entry) => entry.content).map((entry) => [entry.direction, entry.content])).toEqual([
       ['in', 'hello'], ['out', 'hello back'],
     ]);
