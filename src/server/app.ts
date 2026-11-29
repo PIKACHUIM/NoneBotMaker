@@ -22,6 +22,7 @@ import type { ChatAccountContext, ChatPlatformMessage } from './protocols/types'
 import { sendChatMedia, sendChatText } from './protocols/sender';
 import { createPersistentChatbotStores, createStoredChatbotHandler } from './plugins/chatbot/runtime';
 import { createApiRouter } from './routes';
+import { resolveApiMethod } from './runtime-settings';
 
 function handleInboundMessage(account: ChatAccountContext, message: ChatPlatformMessage, bindings: RuntimeBindings): Promise<void> {
   const handler = createStoredChatbotHandler(bindings, {
@@ -36,7 +37,7 @@ export function createApp() {
   const app = new Hono<{ Bindings: RuntimeBindings }>();
   app.use('*', async (context, next) => {
     const bindings = context.env ?? {};
-    const method = bindings.API_METHOD ?? 'webhook';
+    const method = await resolveApiMethod(bindings);
     if (method !== 'webhook' && method !== 'websocket') {
       return context.json({ error: 'invalid_api_method' }, 503);
     }

@@ -116,7 +116,7 @@ import type { CapabilitySourceItem, ChatbotConversationStatus, ChatbotConversati
 const { Title, Text, Paragraph } = Typography;
 const { Sider, Content } = Layout;
 
-type AdminPage = 'overview' | 'plugins' | 'accounts' | 'groups' | 'conversations' | 'providers' | 'prices' | 'budgets' | 'identities' | 'dialogs' | 'voices' | 'memory-policies' | 'skills' | 'mcps' | 'rules' | 'tools' | 'schedules' | 'commands' | 'extensions';
+type AdminPage = 'overview' | 'plugins' | 'accounts' | 'groups' | 'conversations' | 'providers' | 'prices' | 'budgets' | 'identities' | 'dialogs' | 'voices' | 'memory-policies' | 'skills' | 'mcps' | 'rules' | 'tools' | 'schedules' | 'commands' | 'extensions' | 'access';
 type ConversationView = 'status' | 'approvals' | 'logs' | 'statistics' | 'memories';
 type Route = { kind: 'home' } | { kind: 'login' } | { kind: 'setup' } | { kind: 'admin'; page: AdminPage; view?: ConversationView };
 type LibraryData = Record<LibraryKind, LibraryRecord[]>;
@@ -143,6 +143,7 @@ const pageTitles: Record<AdminPage, { title: string; eyebrow: string; descriptio
   schedules: { title: '定时任务', eyebrow: 'RUNTIME / SCHEDULES', description: '按 Cron 表达式定时发送消息、触发提示词、命令或扩展插件。' },
   commands: { title: '命令管理', eyebrow: 'RUNTIME / COMMANDS', description: '查看内置命令，并添加提示词命令或插件命令。' },
   extensions: { title: '扩展插件', eyebrow: 'RUNTIME / EXTENSIONS', description: '通过 HTTP 或自定义 JavaScript 扩展群聊行为。' },
+  access: { title: '接入模式', eyebrow: 'RUNTIME / ACCESS', description: '选择 QQ 事件接收方式；这里的值优先于部署变量 API_METHOD。' },
 };
 
 const SKILL_HUB_OPTIONS = [
@@ -589,6 +590,7 @@ function AdminConsole({ page, view = 'status', onLogout }: { page: AdminPage; vi
     { key: 'overview', icon: <BookOutlined />, label: tr('运行总览') },
     { key: 'platform', icon: <CloudServerOutlined />, label: tr('运行平台'), children: [
       { key: 'accounts', icon: <RobotOutlined />, label: tr('平台账号') },
+      { key: 'access', icon: <SettingOutlined />, label: tr('接入模式') },
       { key: 'groups', icon: <TeamOutlined />, label: tr('群聊管理') },
       { key: 'conversations', icon: <MessageOutlined />, label: tr('会话管理') },
       { key: 'schedules', icon: <ClockCircleOutlined />, label: tr('定时任务') },
@@ -666,6 +668,7 @@ function AdminConsole({ page, view = 'status', onLogout }: { page: AdminPage; vi
             <>
               {page === 'overview' && <OverviewPage accounts={accounts} groups={groups} providers={providers} policies={policies} onNavigate={setPage} />}
               {page === 'plugins' && <PluginsPage data={plugins} onRefresh={refresh} onError={handleError} />}
+              {page === 'access' && <AccessModePage onError={handleError} />}
               {page === 'accounts' && <><AccountsPage data={accounts} onRefresh={refresh} onError={handleError} /><div className="account-memory-section"><h2>{tr('账号共享项目记忆')}</h2><p>{tr('共享项目记忆按平台账号存储，不等同于会话记忆策略。')}</p><ProjectMemoriesPanel data={memories} accounts={accounts} onRefresh={refresh} onError={handleError} /></div></>}
               {page === 'groups' && <GroupsPage groups={groups} accounts={accounts} providers={providers} policies={policies} tools={tools} libraries={libraries} onRefresh={refresh} onError={handleError} />}
               {page === 'conversations' && <section className="conversation-workspace"><Tabs activeKey={view} onChange={(key) => go(`/admin/conversations/${key}`)} items={[
@@ -1058,6 +1061,67 @@ function ToolsPanel({ data, providers, prices, onRefresh, onError }: { data: Lib
       </Form>
     </Drawer>
   </section>;
+}
+
+function AccessModePage({ onError }: { onError: (reason: unknown) => void }) {
+  const { tr } = useI18n();
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [method, setMethod] = useState<'webhook' | 'websocket'>('webhook');
+  const [envMethod, setEnvMethod] = useState<'webhook' | 'websocket'>('webhook');
+  const [source, setSource] = useState<'setting' | 'env'>('env');
+
+  useEffect(() => {
+    let active = true;
+    api.getRuntimeSettings()
+      .then((value) => {
+        if (!active) return;
+        setMethod(value.apiMethod);
+        setEnvMethod(value.envMethod);
+        setSource(value.source);
+      })
+      .catch(onError)
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [onError]);
+
+  const save = async (next: 'webhook' | 'websocket') => {
+    if (next === method) return;
+    setSaving(true);
+    try {
+      await api.saveRuntimeSettings(next);
+      setMethod(next);
+      setSource('setting');
+    } catch (reason) {
+      onError(reason);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Card className="data-card">
+      {loading ? <Skeleton active /> : (
+        <Space direction="vertical" size={18} style={{ width: '100%' }}>
+          <Segmented
+            value={method}
+            disabled={saving}
+            onChange={(value) => void save(value as 'webhook' | 'websocket')}
+            options={[{ label: tr('Webhook（推荐）'), value: 'webhook' }, { label: tr('WebSocket'), value: 'websocket' }]}
+          />
+          <Alert
+            type="warning"
+            showIcon
+            message={tr('切换后必须同步修改 QQ 开放平台的事件订阅方式，否则收不到消息。')}
+            description={tr('Webhook：QQ 主动回调，Durable Object 只在收消息时短暂唤醒，几乎不产生时长计费。WebSocket：保持 3 条长连接，约 336,000 GB-s/月，需要把 DO 消费上限设在 350K 以上。')}
+          />
+          <Typography.Text type="secondary">
+            {source === 'setting' ? tr('当前使用设置页保存的值，已覆盖部署变量。') : `${tr('当前使用部署变量 API_METHOD：')}${envMethod}`}
+          </Typography.Text>
+        </Space>
+      )}
+    </Card>
+  );
 }
 
 function OverviewPage({ accounts, groups, providers, policies, onNavigate }: {

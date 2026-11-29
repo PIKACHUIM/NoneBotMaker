@@ -17,6 +17,7 @@ import { getQQAccessToken, replyToQQGroup, sendQQMedia } from '../../server/prot
 import { resolveQQAccountById } from '../../server/protocols/qq/accounts';
 import { normalizeQQGroupMessage } from '../../server/protocols/qq/message';
 import { QQ_GATEWAY_OBJECT_NAME, type QQAccountContext, type QQGroupMessage } from '../../server/protocols/qq/types';
+import { resolveApiMethod } from '../../server/runtime-settings';
 
 const GATEWAY_ENDPOINT = 'https://api.bot.qq.com/gateway/bot';
 const RECONNECT_BASE_MS = 1_000;
@@ -103,7 +104,7 @@ let sessionSync: Promise<void> | undefined;
 let lastSyncErrorAt = 0;
 
 export async function ensureQQGatewaySessions(bindings: RuntimeBindings): Promise<void> {
-  const method = bindings.API_METHOD ?? 'webhook';
+  const method = await resolveApiMethod(bindings);
   if (method !== 'webhook' && method !== 'websocket') throw new Error('API_METHOD must be webhook or websocket.');
   if (method === 'websocket' && bindings.PLATFORM !== 'cloudflare') {
     throw new Error(`API_METHOD=websocket is only supported on Cloudflare, not ${bindings.PLATFORM ?? 'an unspecified platform'}.`);
@@ -160,7 +161,8 @@ async function sendAccountCommands(bindings: RuntimeBindings, path: '/connect' |
     return;
   }
   await Promise.all(accountIds.map(async (accountId) => {
-    const response = await stub.fetch(new Request(`https://qq-gateway.internal${path}`, {
+    const query = path === '/connect' ? '?method=websocket' : '';
+    const response = await stub.fetch(new Request(`https://qq-gateway.internal${path}${query}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ accountId }),
@@ -255,10 +257,6 @@ export class QQGatewayDurableObject {
       return Response.json({ connected: false });
     }
 
-    if ((this.env.API_METHOD ?? 'webhook') !== 'websocket') {
-      return Response.json({ error: 'websocket_disabled' }, { status: 503 });
-    }
-
     if (request.method === 'POST' && url.pathname === '/connect') {
       let body: { accountId?: unknown };
       try {
@@ -269,6 +267,11 @@ export class QQGatewayDurableObject {
       if (typeof body.accountId !== 'string' || body.accountId.length === 0) {
         return Response.json({ error: 'invalid_request' }, { status: 400 });
       }
+      // 运行模式以请求携带的值为准，避免设置页切换后还要重新部署。
+      const requested = url.searchParams.get('method');
+      const method = requested === 'websocket' || requested === 'webhook' ? requested : (this.env.API_METHOD ?? 'webhook');
+      if (method !== 'websocket') return Response.json({ error: 'websocket_disabled' }, { status: 503 });
+      await this.state.storage.put('apiMethod', 'websocket');
 
       const connection = this.connection(body.accountId);
       try {
@@ -320,7 +323,7 @@ export class QQGatewayDurableObject {
     const readState = store.getState.bind(store);
     const writeState = store.setState.bind(store);
     if (action === 'reconnect') {
-      if ((this.env.API_METHOD ?? 'webhook') !== 'websocket') return Response.json({ error: 'gateway_disabled' }, { status: 409 });
+      if (await this.currentApiMethod() !== 'websocket') return Response.json({ error: 'gateway_disabled' }, { status: 409 });
       const connection = this.connection(accountId);
       try {
         // Force a fresh QQ Gateway handshake even if the previous socket looks OPEN but is stale.
@@ -478,7 +481,7 @@ export class QQGatewayDurableObject {
 
   async alarm(): Promise<void> {
     // 重连优先于可能较长的消息处理，避免provider请求阻塞gateway恢复。
-    if ((this.env.API_METHOD ?? 'webhook') !== 'websocket') await this.disconnectAll();
+    if (await this.currentApiMethod() !== 'websocket') await this.disconnectAll();
     else {
       // 一个 alarm 服务所有账号：逐个恢复连接，单个账号失败不影响其他账号。
       for (const accountId of await this.knownAccountIds()) {
@@ -1153,6 +1156,13 @@ export class QQGatewayDurableObject {
     return created;
   }
 
+  /** 存储里的模式优先，其次部署变量；设置页切换后无需重新部署。 */
+  private async currentApiMethod(): Promise<'webhook' | 'websocket'> {
+    const stored = await this.state.storage.get<string>('apiMethod');
+    if (stored === 'webhook' || stored === 'websocket') return stored;
+    return this.env.API_METHOD === 'websocket' ? 'websocket' : 'webhook';
+  }
+
   private async knownAccountIds(): Promise<string[]> {
     // 只认共享实例自己的账号表：旧的分账号实例残留 accountId，若继续回连会重复收消息。
     const stored = await this.state.storage.get<string[]>('accountIds') ?? [];
@@ -1193,6 +1203,7 @@ export class QQGatewayDurableObject {
     for (const connection of [...this.connections.values()]) await this.closeSocket(connection);
     this.connections.clear();
     await this.state.storage.delete('accountIds');
+    await this.state.storage.delete('apiMethod');
     await this.state.storage.delete('accountId');
     await this.state.storage.delete('gatewayAlarmAt');
     await this.state.storage.deleteAlarm();

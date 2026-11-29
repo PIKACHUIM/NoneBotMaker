@@ -3,6 +3,7 @@ import type { RuntimeBindings } from '../../../shared/types';
 import { QQ_GATEWAY_OBJECT_NAME, type QQAccountContext, type QQGroupMessage } from './types';
 import { normalizeQQGroupMessage } from './message';
 import { signWebhookChallenge, verifyWebhookSignature } from './signature';
+import { resolveApiMethod } from '../../runtime-settings';
 
 const MAX_WEBHOOK_BODY_BYTES = 1_048_576;
 const ACK = { op: 12 } as const;
@@ -40,7 +41,7 @@ export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
 
   router.post('/webhook/qq', async (context) => {
     const bindings = context.env ?? {};
-    const method = bindings.API_METHOD ?? 'webhook';
+    const method = await resolveApiMethod(bindings);
     const appId = context.req.header('X-Bot-Appid') ?? '';
     const traceBase = {
       appId: appId || '(none)',

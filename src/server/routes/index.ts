@@ -17,9 +17,10 @@ import { registerSetupRoutes } from './setup';
 import { registerChatbotRuntimeRoutes } from './chatbot-runtime';
 import { registerChatbotMemoryRoutes } from './chatbot-memories';
 import { registerCapabilitySourceRoutes } from './capability-sources';
+import { registerRuntimeSettingRoutes } from './runtime-settings';
 import { isInternalSchedulePath, registerScheduleRoutes } from './schedules';
 
-const MANAGED_PATH = /(?:^|\/)(plugins|accounts|groups|providers|prices|skills|mcps|rules|tools|memories|policies|chatbot|logs|capability-sources|schedules|commands|extensions)(?:\/|$)/;
+const MANAGED_PATH = /(?:^|\/)(plugins|accounts|groups|providers|prices|skills|mcps|rules|tools|memories|policies|chatbot|logs|capability-sources|schedules|commands|extensions|settings)(?:\/|$)/;
 const AUTH_PATH = /^\/(?:api\/)?auth(?:\/|$)/;
 const QQ_WEBHOOK_PATH = /(?:^|\/)webhook\/qq\/?$/;
 const LOG_CLEANUP_PATH = /(?:^|\/)internal\/logs\/purge\/?$/;
@@ -110,6 +111,7 @@ export function createApiRouter() {
   registerChatbotRuntimeRoutes(api);
   registerChatbotMemoryRoutes(api);
   registerCapabilitySourceRoutes(api);
+  registerRuntimeSettingRoutes(api);
   registerScheduleRoutes(api);
   registerManagementRoutes(api);
   return api;

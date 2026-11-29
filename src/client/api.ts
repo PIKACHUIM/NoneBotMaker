@@ -393,4 +393,16 @@ export const api = {
     }
     throw new Error('日志接口返回格式无效，预期为数组或分页对象');
   },
+  async getRuntimeSettings() {
+    const payload = await request<{ apiMethod?: 'webhook' | 'websocket'; source?: string; envMethod?: 'webhook' | 'websocket' }>('/api/settings/runtime');
+    return {
+      apiMethod: payload.apiMethod === 'websocket' ? 'websocket' as const : 'webhook' as const,
+      source: payload.source === 'setting' ? 'setting' as const : 'env' as const,
+      envMethod: payload.envMethod === 'websocket' ? 'websocket' as const : 'webhook' as const,
+    };
+  },
+  async saveRuntimeSettings(apiMethod: 'webhook' | 'websocket') {
+    await request('/api/settings/runtime', { method: 'PUT', ...jsonBody({ apiMethod }) });
+    return apiMethod;
+  },
 };
