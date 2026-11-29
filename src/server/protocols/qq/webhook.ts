@@ -17,28 +17,51 @@ export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
   const router = new Hono<{ Bindings: RuntimeBindings }>();
   const now = dependencies.now ?? Date.now;
   const recent = new Map<string, { at: number; processing: Promise<void> }>();
+  let lastHitAt = 0;
+
+  /** 命中记录：正常请求每 5 秒最多一条，拒绝原因不受节流限制。 */
+  async function trace(bindings: RuntimeBindings, details: Record<string, unknown>, force = false): Promise<void> {
+    if (!force && now() - lastHitAt < 5_000) return;
+    lastHitAt = now();
+    await recordWebhookEvent(bindings, details);
+  }
 
   router.post('/webhook/qq', async (context) => {
     const bindings = context.env ?? {};
     const method = bindings.API_METHOD ?? 'webhook';
+    const appId = context.req.header('X-Bot-Appid') ?? '';
+    const traceBase = {
+      appId: appId || '(none)',
+      ct: (context.req.header('content-type') ?? '').slice(0, 40),
+      sig: Boolean(context.req.header('X-Signature-Ed25519')),
+      ts: context.req.header('X-Signature-Timestamp') ?? '',
+      ua: (context.req.header('user-agent') ?? '').slice(0, 60),
+      colo: (context.req.raw as { cf?: { colo?: string } }).cf?.colo ?? '',
+    };
     if (method !== 'webhook') {
+      await trace(bindings, { event: 'reject', reason: `method:${method}`, ...traceBase }, true);
       const unsupportedPlatform = method === 'websocket' && bindings.PLATFORM !== 'cloudflare';
       return unsupportedPlatform
         ? context.json({ error: 'websocket_unsupported' }, 503)
         : context.json({ error: 'webhook_disabled' }, 404);
     }
 
-    const appId = context.req.header('X-Bot-Appid');
-    if (!appId) return context.json({ error: 'invalid callback' }, 401);
+    await trace(bindings, { event: 'hit', ...traceBase });
+    if (!appId) {
+      await trace(bindings, { event: 'reject', reason: 'missing_appid', ...traceBase }, true);
+      return context.json({ error: 'invalid callback' }, 401);
+    }
 
     const account = await dependencies.resolveAccount(appId, bindings);
     const appSecret = account?.appSecret ?? account?.botSecret;
     if (!account || account.appId !== appId || !appSecret) {
+      await trace(bindings, { event: 'reject', reason: 'unknown_appid', ...traceBase }, true);
       return context.json({ error: 'invalid callback' }, 401);
     }
 
     const contentType = context.req.header('content-type') ?? '';
     if (!/^application\/json(?:\s*;|$)/i.test(contentType)) {
+      await trace(bindings, { event: 'reject', reason: 'bad_content_type', ...traceBase }, true);
       return context.json({ error: 'invalid callback' }, 415);
     }
     const contentLength = Number(context.req.header('content-length') ?? 0);
@@ -62,6 +85,7 @@ export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
     let offset = 0;
     for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength; }
     if (body.length === 0 || body.length > MAX_WEBHOOK_BODY_BYTES) {
+      await trace(bindings, { event: 'reject', reason: 'empty_body', ...traceBase }, true);
       return context.json({ error: 'invalid callback' }, 400);
     }
 
@@ -69,9 +93,11 @@ export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
     try {
       payload = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(body)) as QQWebhookPayload;
     } catch {
+      await trace(bindings, { event: 'reject', reason: 'bad_json', ...traceBase }, true);
       return context.json({ error: 'invalid callback' }, 400);
     }
     if (!payload || typeof payload !== 'object' || !Number.isInteger(payload.op)) {
+      await trace(bindings, { event: 'reject', reason: 'bad_payload', ...traceBase }, true);
       return context.json({ error: 'invalid callback' }, 400);
     }
 
@@ -84,6 +110,7 @@ export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
         typeof challenge.plain_token !== 'string' ||
         !/^[A-Za-z0-9_-]{1,256}$/.test(challenge.plain_token)
       ) {
+        await trace(bindings, { event: 'reject', reason: 'bad_challenge', ...traceBase }, true);
         return context.json({ error: 'invalid callback' }, 400);
       }
       const signature = await signWebhookChallenge(appSecret, challenge.event_ts, challenge.plain_token);
@@ -91,7 +118,10 @@ export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
       return context.json({ plain_token: challenge.plain_token, signature });
     }
 
-    if (payload.op !== 0) return context.json({ error: 'invalid callback' }, 400);
+    if (payload.op !== 0) {
+      await trace(bindings, { event: 'reject', reason: `op:${payload.op}`, ...traceBase }, true);
+      return context.json({ error: 'invalid callback' }, 400);
+    }
     const timestamp = context.req.header('X-Signature-Timestamp');
     const signature = context.req.header('X-Signature-Ed25519');
     if (
@@ -101,6 +131,7 @@ export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
       Math.abs(now() - Number(timestamp) * 1000) > 5 * 60_000 ||
       !(await verifyWebhookSignature(appSecret, timestamp, body, signature))
     ) {
+      await trace(bindings, { event: 'reject', reason: 'bad_signature', ...traceBase, t: payload.t ?? '', op: payload.op }, true);
       return context.json({ error: 'invalid callback' }, 401);
     }
 
@@ -136,19 +167,21 @@ export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
         if (!queued && capHit) {
           // DO 被消费上限挡住时不能静默丢消息：先 ACK，再在 Worker 内用 D1 存储处理。
           const processing = processInline(account, message, bindings);
-          await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, queued: false, fallback: 'inline', error: queueError });
+          await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, t: payload.t ?? '', op: payload.op, queued: false, fallback: 'inline', error: queueError });
           try { context.executionCtx.waitUntil(processing.catch(() => undefined)); }
           catch { await processing.catch(() => undefined); }
           return context.json(ACK);
         }
         if (!queued) {
-          await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, queued: false, error: queueError });
+          await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, t: payload.t ?? '', queued: false, error: queueError });
           return context.json({ error: 'queue_unavailable' }, 503);
         }
-        await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, queued: true });
+        await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, t: payload.t ?? '', queued: true });
       } else {
         await processInline(account, message, bindings);
       }
+    } else {
+      await trace(bindings, { event: 'ignored', appId: account.appId, t: payload.t ?? '', op: payload.op }, true);
     }
     return context.json(ACK);
   });
