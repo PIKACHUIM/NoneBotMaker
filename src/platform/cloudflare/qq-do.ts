@@ -139,8 +139,11 @@ async function sendAccountCommands(bindings: RuntimeBindings, path: '/connect' |
   const accountIds = accounts.filter((account) => account.protocol === 'qq').map((account) => account.id);
   // 所有 QQ 账号共用同一个 DO，连接数由 DO 内部维护。
   const stub = namespace.get(namespace.idFromName(QQ_GATEWAY_OBJECT_NAME));
+  const results: Array<{ accountId: string; status: number; body?: string }> = [];
   if (path === '/disconnect') {
     const response = await stub.fetch(new Request('https://qq-gateway.internal/disconnect', { method: 'POST' }));
+    results.push({ accountId: QQ_GATEWAY_OBJECT_NAME, status: response.status });
+    await recordGatewaySync(bindings, path, accountIds, results);
     if (!response.ok) throw new Error('Unable to update QQ gateway sessions.');
     return;
   }
@@ -150,8 +153,22 @@ async function sendAccountCommands(bindings: RuntimeBindings, path: '/connect' |
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ accountId }),
     }));
+    results.push({ accountId, status: response.status, body: (await response.text()).slice(0, 200) });
     if (!response.ok) throw new Error('Unable to update QQ gateway sessions.');
   }));
+  await recordGatewaySync(bindings, path, accountIds, results);
+}
+
+/** 只记录最近一次同步结果，便于在没有 wrangler tail 时排查网关连接。 */
+async function recordGatewaySync(bindings: RuntimeBindings, path: string, accountIds: string[], results: Array<{ accountId: string; status: number; body?: string }>): Promise<void> {
+  const db = bindings.DB;
+  if (!db) return;
+  const at = new Date().toISOString();
+  const value = JSON.stringify({ path, accounts: accountIds.length, results, updatedAt: at });
+  try {
+    await db.prepare('INSERT INTO records (kind, id, value, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(kind, id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
+      .bind('gateway-sync', 'last', value, at).run();
+  } catch { /* diagnostics are best effort */ }
 }
 
 export class QQGatewayDurableObject {
