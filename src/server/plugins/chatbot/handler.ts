@@ -236,7 +236,10 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
       }
       return;
     }
-    if (!group?.enabled || !registered) return;
+    if (!group?.enabled || !registered) {
+      await log('in', '', 'conversation_ignored', { registered, groupEnabled: group?.enabled === true });
+      return;
+    }
     const config = { ...account.pluginConfig, ...group.config };
     const memoryEnabled = configBoolean(config, 'memory_enabled', false);
     if (memoryEnabled && group.memoryPolicy && !dependencies.conversationMemories) throw new Error('Persistent conversation memory database is unavailable.');
@@ -807,7 +810,10 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
     if (!approvalIntent && !resumeWait && !message.isWake && kind === 'group' && !permitted.some((incoming) => incoming.mentionsBot)) {
       const rate = Number.isFinite(group.nonMentionReplyRate) ? group.nonMentionReplyRate : DEFAULT_NON_MENTION_REPLY_RATE;
       if (random() >= rate) {
-        if (!slangCollector || !(await slangCollector.hasProcessableBatch())) return;
+        if (!slangCollector || !(await slangCollector.hasProcessableBatch())) {
+          await log('out', '', 'non_mention_dropped', { rate });
+          return;
+        }
         slangOnlyTurn = true;
       }
     }
@@ -821,7 +827,11 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
     if (!provider && !providerId && configString(config, 'agent_base_url') && configString(config, 'agent_api_key')) provider = {
       id: 'plugin-default', name: 'Plugin default', baseUrl: configString(config, 'agent_base_url'), apiKey: configString(config, 'agent_api_key'), enabled: true, models: [], createdAt: '', updatedAt: '',
     };
-    if (!provider?.enabled) { if (approvedResult) await send(`审批已执行；AI供应商不可用。\n${approvedResult.content}`); return; }
+    if (!provider?.enabled) {
+      await log('out', '', 'provider_unavailable', { providerId, found: Boolean(provider) });
+      if (approvedResult) await send(`审批已执行；AI供应商不可用。\n${approvedResult.content}`);
+      return;
+    }
     secrets.push(provider.apiKey);
     const model = group.model || configString(config, 'agent_model');
     if (!model) { if (approvedResult) { await send(`审批已执行；未配置后续模型。\n${approvedResult.content}`); return; } throw new Error('Chat model is not configured.'); }
