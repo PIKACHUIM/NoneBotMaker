@@ -59,9 +59,18 @@ export default {
     }
     const isApplicationPath = url.pathname.startsWith('/api/') || url.pathname.startsWith('/webhook/');
     if (isApplicationPath || !env.ASSETS) {
-      return app.fetch(request, bindings);
+      const response = await app.fetch(request, bindings);
+      // 任何 POST 都留痕：QQ 回调地址写错时也能看到它到底打到了哪里。
+      if (request.method === 'POST' && !url.pathname.startsWith('/api/') && context) {
+        context.waitUntil(recordInboundPost(bindings, url.pathname, response.status, request));
+      }
+      return response;
     }
-    return env.ASSETS.fetch(request);
+    const assetResponse = await env.ASSETS.fetch(request);
+    if (request.method === 'POST' && context) {
+      context.waitUntil(recordInboundPost(bindings, url.pathname, assetResponse.status, request));
+    }
+    return assetResponse;
   },
   scheduled(controller: ScheduledControllerLike, env: RuntimeBindings, context: ExecutionContextLike): void {
     const bindings = { ...env, PLATFORM: 'cloudflare' };
@@ -74,3 +83,23 @@ export default {
     }
   },
 };
+
+/** 记录最近一次外部 POST，用于确认平台回调是否真的到达了 Worker。 */
+async function recordInboundPost(bindings: RuntimeBindings, path: string, status: number, request: Request): Promise<void> {
+  const db = bindings.DB;
+  if (!db) return;
+  const at = new Date().toISOString();
+  const value = JSON.stringify({
+    path,
+    status,
+    appId: request.headers.get('X-Bot-Appid') ?? '',
+    ct: (request.headers.get('content-type') ?? '').slice(0, 40),
+    ua: (request.headers.get('user-agent') ?? '').slice(0, 60),
+    colo: (request as { cf?: { colo?: string } }).cf?.colo ?? '',
+    updatedAt: at,
+  });
+  try {
+    await db.prepare('INSERT INTO records (kind, id, value, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(kind, id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
+      .bind('webhook-any', 'last', value, at).run();
+  } catch { /* diagnostics are best effort */ }
+}
