@@ -3066,8 +3066,11 @@ function ThemedApp() {
           colorText: dark ? '#e6ecea' : '#16201e',
           colorTextSecondary: dark ? '#a1b0ae' : '#5c6b67',
           colorBorder: dark ? '#303d40' : '#d5dfdc',
-          borderRadius: 3,
-          fontFamily: '"IBM Plex Sans", "Noto Sans SC", "Microsoft YaHei", sans-serif',
+          borderRadius: 8,
+          borderRadiusLG: 12,
+          borderRadiusSM: 6,
+          fontFamily: '"Inter", "HarmonyOS Sans SC", "PingFang SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif',
+          fontSize: 14,
           controlHeight: 38,
         },
       }}
