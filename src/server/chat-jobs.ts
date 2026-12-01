@@ -151,4 +151,5 @@ export async function cancelWakeJob(db: D1DatabaseLike, accountId: string, group
 /** 清理已完成/失败/取消的任务，避免任务表无限增长。 */
 export async function pruneChatJobs(db: D1DatabaseLike, at = Date.now()): Promise<void> {
   await db.prepare("DELETE FROM chat_jobs WHERE status IN ('done', 'failed', 'cancelled') AND updated_at < ?").bind(at - RETENTION_MS).run();
+  await db.prepare("DELETE FROM records WHERE kind = 'chat-job-error' AND updated_at < ?").bind(new Date(at - RETENTION_MS).toISOString()).run();
 }
