@@ -596,6 +596,54 @@ describe('createChatbotHandler', () => {
     expect(completed?.details).toMatchObject({ requestedModel: 'MiniMax-H3', protocol: 'minimax-v2' });
   });
 
+  it('queues MiniMax V2 tasks and delivers the finished video from a scheduled wake', async () => {
+    const videoBytes = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 0, 0]);
+    const sendMedia = vi.fn(async (_bot: QQAccountContext, _target: string, _messageId: string, _media: OutboundMedia, _options: ReplyOptions) => undefined);
+    let state: JsonObject = {};
+    let chatRounds = 0;
+    const fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === 'https://video.example/v2/video_generation') return Response.json({ task_id: 'v2-async' });
+      if (url === 'https://video.example/v2/query/video_generation/v2-async') return Response.json({
+        task: { status: 'succeeded', content: { url: 'https://cdn.example.com/async.mp4' } },
+      });
+      if (url === 'https://cdn.example.com/async.mp4') return new Response(videoBytes, { headers: { 'content-type': 'video/mp4' } });
+      chatRounds += 1;
+      return Response.json({ choices: [{ message: chatRounds === 1
+        ? { content: '', tool_calls: [{ id: 'video-call', type: 'function', function: { name: 'chat_generate_video', arguments: '{"prompt":"waves"}' } }] }
+        : { content: 'queued' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } });
+    });
+    const toolRecord = { id: 'builtin-chat-generate-video', name: 'Video', description: '', enabled: true,
+      config: { kind: 'builtin', name: 'chat_generate_video', providerId: 'video-provider',
+        protocol: 'minimax-v2', resolution: '768P', duration: 5, fallbackCostPerSecond: 0.2 }, createdAt: '', updatedAt: '' };
+    const scheduleWake = vi.fn(async () => undefined);
+    const { deps, writtenLogs } = dependencies({ fetch, sendMedia, logRecord: 'true', scheduleWake,
+      findGroup: vi.fn(async () => ({ ...group, config: { media_video_enabled: true }, toolIds: [toolRecord.id], toolApprovalMode: 'all-allow' as const })),
+      findTool: vi.fn(async (id) => id === toolRecord.id ? toolRecord : null),
+      findProvider: vi.fn(async (id) => id === 'video-provider'
+        ? { ...provider, id, baseUrl: 'https://video.example/v1', models: ['MiniMax-H3'], defaultModel: 'MiniMax-H3' } : provider),
+      findPrice: vi.fn(async (model) => model === 'MiniMax-H3'
+        ? { id: 'v2-price', model, name: 'H3', enabled: true, currency: 'USD' as const, unit: 'tokens' as const, inputCostPerMillion: 0, outputCostPerMillion: 0, videoCostPerSecond: 0.08, createdAt: '', updatedAt: '' }
+        : { id: 'text-price', model, name: 'text', enabled: true, currency: 'USD' as const, unit: 'tokens' as const, inputCostPerMillion: 1, outputCostPerMillion: 2, createdAt: '', updatedAt: '' }),
+      getState: vi.fn(async () => structuredClone(state)),
+      setState: vi.fn(async (_key, next) => { state = structuredClone(next); }),
+    });
+    const handler = createChatbotHandler(deps);
+    await handler(account, message());
+    expect(sendMedia).not.toHaveBeenCalled();
+    expect(scheduleWake).toHaveBeenCalledWith(account, expect.any(Object), 60, '视频生成任务轮询');
+    expect(state.pendingVideoJob).toMatchObject({ taskId: 'v2-async', attempts: 0, cost: 0.4 });
+    expect(writtenLogs.mock.calls.flatMap(([logs]) => logs).some((item) => item.status === 'video_queued')).toBe(true);
+
+    await handler(account, message({ id: 'wake-1', eventId: 'wake:video', isWake: true, wakeReason: '视频生成任务轮询', text: '视频生成任务轮询' }));
+    expect(sendMedia).toHaveBeenCalledOnce();
+    expect(sendMedia.mock.calls[0][3]).toMatchObject({ type: 'video', contentType: 'video/mp4', bytes: videoBytes });
+    expect(deps.recordGroupCost).toHaveBeenCalledWith(expect.any(Object), 0.4, 1_000);
+    expect(state.pendingVideoJob).toBeUndefined();
+    expect(chatRounds).toBe(2);
+    expect(writtenLogs.mock.calls.flatMap(([logs]) => logs).some((item) => item.status === 'video_completed')).toBe(true);
+  });
+
   it('exposes the video tool even when the provider only advertises image input capability', async () => {
     const fetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => Response.json({ choices: [{ message: { content: 'normal reply' } }] }));
     const toolRecord = { id: 'builtin-chat-generate-video', name: 'Video', description: '', enabled: true,

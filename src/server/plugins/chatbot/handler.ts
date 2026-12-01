@@ -17,7 +17,7 @@ import { SlangWorkflow } from './slang';
 import { createVoiceLibrary, type VoiceAssetStore } from './voice-library';
 import { createCustomApiToolsFromRecords } from './custom-tools';
 import { generateImage, ImageGenerationAttemptError, type ImageGenerationRequest, type ImageSizeTier } from './image-generation';
-import { generateVideo, VideoGenerationAttemptError, type VideoGenerationRequest, type VideoProtocol, type VideoResolution } from './video-generation';
+import { createMiniMaxV2Task, generateVideo, pollMiniMaxV2Task, videoCostFor, VideoGenerationAttemptError, type CreatedVideoTask, type VideoGenerationRequest, type VideoProtocol, type VideoResolution } from './video-generation';
 import { ToolApprovalManager, type ApprovedToolResult } from './approval';
 import { incomingContent, mediaUnderstandingMode, storedMessages } from './media';
 import { describeMedia } from './media-understanding';
@@ -26,6 +26,24 @@ import { createUtilityTools } from './utility-tools';
 
 export interface ReplyOptions { seq: number; conversationType: ConversationType; replyToken?: string }
 export interface OutboundMedia { type: 'image' | 'audio' | 'video' | 'file'; bytes: Uint8Array; contentType: string; filename: string }
+interface PendingVideoJob {
+  providerId: string;
+  model: string;
+  taskId: string;
+  protocol: 'minimax-v2';
+  resolution: VideoResolution;
+  duration: number;
+  cost: number;
+  pricingSource: 'price' | 'per_second_fallback';
+  priceId?: string;
+  createdAt: number;
+  attempts: number;
+}
+/** Wakes scheduled for this reason only poll the provider; they must never start a model turn. */
+const VIDEO_JOB_WAKE_REASON = '视频生成任务轮询';
+const VIDEO_JOB_WAKE_DELAY_SECONDS = 60;
+const VIDEO_JOB_MAX_ATTEMPTS = 40;
+const VIDEO_JOB_TTL_MS = 45 * 60_000;
 export interface ChatbotHandlerDependencies {
   findGroup(accountId: string, externalId: string, conversationType?: ConversationType): Promise<GroupRecord | null>;
   findProvider(providerId: string): Promise<ProviderRecord | null>;
@@ -95,6 +113,21 @@ function validAgentWait(value: unknown, at: number): PendingAgentWait | null {
         entry.role === 'tool' && typeof entry.tool_call_id !== 'string')) return null;
   if (new TextEncoder().encode(JSON.stringify(wait.messages)).byteLength > 80_000) return null;
   return wait as PendingAgentWait;
+}
+function validPendingVideoJob(value: unknown, at: number): PendingVideoJob | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const job = value as Partial<PendingVideoJob>;
+  if (typeof job.providerId !== 'string' || !job.providerId || job.providerId.length > 128) return null;
+  if (typeof job.model !== 'string' || !job.model || job.model.length > 256 || !/^[\w./:-]+$/.test(job.model)) return null;
+  if (typeof job.taskId !== 'string' || !/^[\w.:-]{1,256}$/.test(job.taskId)) return null;
+  if (job.protocol !== 'minimax-v2' || (job.resolution !== '768P' && job.resolution !== '1080P')) return null;
+  if (!Number.isSafeInteger(job.duration) || (job.duration as number) < 1 || (job.duration as number) > 30) return null;
+  if (typeof job.cost !== 'number' || !Number.isFinite(job.cost) || job.cost <= 0 || job.cost > 1_000_000) return null;
+  if (job.pricingSource !== 'price' && job.pricingSource !== 'per_second_fallback') return null;
+  if (job.priceId !== undefined && (typeof job.priceId !== 'string' || job.priceId.length > 128)) return null;
+  if (typeof job.attempts !== 'number' || !Number.isSafeInteger(job.attempts) || job.attempts < 0 || job.attempts > 1_000) return null;
+  if (typeof job.createdAt !== 'number' || !Number.isFinite(job.createdAt) || job.createdAt <= 0 || at - job.createdAt > VIDEO_JOB_TTL_MS) return null;
+  return job as PendingVideoJob;
 }
 export function resetOutboundRateLimits(): void { outboundWindows.clear(); }
 
@@ -434,6 +467,96 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
         try { await log('out', part, 'sent', { seq, ...(replyToMessageId ? { replyToMessageId } : {}) }); } catch { postSendLogFailed = true; }
       }
     }
+    async function persistVideoJob(job: PendingVideoJob | null): Promise<void> {
+      if (job) state.pendingVideoJob = job as unknown as JsonObject;
+      else delete state.pendingVideoJob;
+      try { await dependencies.setState?.(key, state); }
+      catch (error) {
+        try { await log('out', '', 'video_state_error', { error: error instanceof Error ? error.message : 'Video state persistence failed.' }); }
+        catch { /* Logging failures must not block the video delivery. */ }
+      }
+    }
+    async function abandonVideoJob(job: PendingVideoJob, errorText: string, notify: boolean): Promise<void> {
+      await persistVideoJob(null);
+      try {
+        await log('out', '', 'video_failed', { model: job.model, providerId: job.providerId, resolution: job.resolution, duration: job.duration,
+          taskId: job.taskId, attempts: job.attempts, error: errorText });
+      } catch { /* best effort */ }
+      if (!notify) return;
+      try { await send(`视频生成失败：${errorText}`.slice(0, 500)); }
+      catch { /* A rate-limited notice is not worth failing the turn. */ }
+    }
+    async function retryVideoJob(job: PendingVideoJob, note: string, wakeDriven: boolean): Promise<void> {
+      job.attempts += 1;
+      if (job.attempts >= VIDEO_JOB_MAX_ATTEMPTS) {
+        await abandonVideoJob(job, `视频生成超时（${note}）`, wakeDriven);
+        return;
+      }
+      await persistVideoJob(job);
+      if (!wakeDriven) return;
+      try { await dependencies.scheduleWake?.(account, message, VIDEO_JOB_WAKE_DELAY_SECONDS, VIDEO_JOB_WAKE_REASON); }
+      catch (error) {
+        try { await log('out', '', 'video_wake_failed', { taskId: job.taskId, error: error instanceof Error ? error.message : 'Wake scheduling failed.' }); }
+        catch { /* best effort */ }
+      }
+    }
+    /**
+     * MiniMax V2 is asynchronous: the tool only creates the provider task, then wakes poll it.
+     * Returns true when the turn was consumed by a video wake and must not start a model round.
+     */
+    async function resumeVideoJob(): Promise<boolean> {
+      const wakeDriven = message.isWake === true && message.wakeReason === VIDEO_JOB_WAKE_REASON;
+      if (state.pendingVideoJob === undefined) return wakeDriven;
+      const job = validPendingVideoJob(state.pendingVideoJob, now());
+      if (!job) {
+        try { await log('out', '', 'video_job_discarded', { error: 'The pending video task expired or was invalid.' }); }
+        catch { /* best effort */ }
+        await persistVideoJob(null);
+        return wakeDriven;
+      }
+      const videoProvider = await dependencies.findProvider(job.providerId);
+      if (!videoProvider?.enabled || !videoProvider.apiKey) {
+        await abandonVideoJob(job, '视频模型接口不可用', wakeDriven);
+        return wakeDriven;
+      }
+      let polled;
+      try { polled = await pollMiniMaxV2Task(videoProvider, { taskId: job.taskId, model: job.model, protocol: 'minimax-v2' }, fetchImpl); }
+      catch (error) {
+        await retryVideoJob(job, error instanceof Error ? error.message : '视频状态查询失败', wakeDriven);
+        return wakeDriven;
+      }
+      if (!polled.done) {
+        await retryVideoJob(job, '提供方仍在生成', wakeDriven);
+        return wakeDriven;
+      }
+      if (polled.error || !polled.bytes) {
+        await abandonVideoJob(job, polled.error ?? '视频接口没有返回文件', wakeDriven);
+        return wakeDriven;
+      }
+      const bytes = polled.bytes;
+      await dependencies.recordGroupCost(group!, job.cost, now());
+      try {
+        await log('out', '', 'video_completed', { model: job.model, requestedModel: job.model, protocol: job.protocol, providerId: job.providerId,
+          resolution: job.resolution, duration: job.duration, cost: job.cost, pricingSource: job.pricingSource,
+          estimated: job.pricingSource === 'per_second_fallback', ...(job.priceId ? { priceId: job.priceId } : {}),
+          media: { type: 'video', contentType: 'video/mp4', size: bytes.byteLength } });
+      } catch { /* best effort */ }
+      await persistVideoJob(null);
+      try {
+        if (!(await (dependencies.reserveOutbound ?? reserveOutbound)(key, 1, now(), Math.trunc(configNumber(config, 'bridge_max_messages_per_minute', 6, 1, 60))))) throw new Error('Outbound message rate limit reached.');
+        seq += 1;
+        await dependencies.sendMedia!(account, message.groupId, message.id,
+          { type: 'video', bytes, contentType: 'video/mp4', filename: 'generated.mp4' },
+          { seq, conversationType: kind, ...(message.replyToken ? { replyToken: message.replyToken } : {}) });
+        sentCount += 1;
+        try { await log('out', '[生成视频]', 'sent', { seq, media: { type: 'video', contentType: 'video/mp4', size: bytes.byteLength } }); }
+        catch { postSendLogFailed = true; }
+      } catch (error) {
+        try { await log('out', '', 'video_send_failed', { model: job.model, error: error instanceof Error ? error.message : 'Video send failed.' }); }
+        catch { /* best effort */ }
+      }
+      return wakeDriven;
+    }
     async function imageGenerationTool(record: LibraryRecord, billingGroup: GroupRecord = group!): Promise<AgentTool | null> {
       if (!dependencies.sendMedia || !record.enabled || record.config.kind !== 'builtin' || record.config.name !== 'chat_generate_image') return null;
       const mediaConfig = { ...config, ...(billingGroup.config ?? {}) };
@@ -510,6 +633,30 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
             model: resolvedVideoModel, prompt: String(args.prompt), duration, resolution,
             protocol: protocol as VideoProtocol, fallbackCostPerSecond,
           };
+          if (protocol === 'minimax-v2' && dependencies.getState && dependencies.setState && dependencies.scheduleWake) {
+            if (validPendingVideoJob(state.pendingVideoJob, now())) throw new Error('A video is already being generated in this conversation.');
+            const estimate = videoCostFor(videoProvider, request, videoPrice);
+            let created: CreatedVideoTask;
+            try { created = await createMiniMaxV2Task(videoProvider, request, fetchImpl); }
+            catch (error) {
+              await log('out', '', 'video_failed', { model: resolvedVideoModel, providerId, resolution, duration,
+                error: error instanceof Error ? error.message : 'Video generation failed.' });
+              throw error;
+            }
+            const job: PendingVideoJob = {
+              providerId: videoProvider.id, model: created.model, taskId: created.taskId, protocol: 'minimax-v2',
+              resolution, duration, cost: estimate.cost, pricingSource: estimate.pricingSource,
+              ...(estimate.priceId ? { priceId: estimate.priceId } : {}), createdAt: now(), attempts: 0,
+            };
+            await persistVideoJob(job);
+            try { await dependencies.scheduleWake(account, message, VIDEO_JOB_WAKE_DELAY_SECONDS, VIDEO_JOB_WAKE_REASON); }
+            catch (error) {
+              await log('out', '', 'video_wake_failed', { taskId: job.taskId, error: error instanceof Error ? error.message : 'Wake scheduling failed.' });
+            }
+            await log('out', '', 'video_queued', { model: job.model, providerId: videoProvider.id, resolution, duration, taskId: job.taskId,
+              cost: job.cost, pricingSource: job.pricingSource, estimated: estimate.estimated });
+            return JSON.stringify({ queued: true, taskId: job.taskId, model: job.model, resolution, duration, estimated: estimate.estimated });
+          }
           let result;
           try { result = await generateVideo(videoProvider, request, videoPrice, fetchImpl); }
           catch (error) {
@@ -552,6 +699,8 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
     }
     for (const incoming of batch) await log('in', message.isWake ? '' : incoming.text, message.isWake ? 'wake' : permitted.includes(incoming) ? 'received' : 'denied', { userName: incoming.userName, ...(message.isWake ? { scheduled: true, wakeReason: message.wakeReason } : {}), attachments: incoming.attachments?.map(({ type, contentType, filename, size }) => ({ type, contentType, filename, size })) }, incoming);
     if (!permitted.length) return;
+    // Video wakes only exist to poll the provider; user turns poll opportunistically and continue.
+    if (await resumeVideoJob()) return;
     const helpCommand = message.isWake ? undefined : permitted.find((incoming) => /^\/help\b/i.test(incoming.text.trim()));
     if (helpCommand) {
       await send(helpText(isOwner(helpCommand)));

@@ -42,6 +42,25 @@ export interface VideoGenerationResult {
   protocol: VideoProtocol;
 }
 
+export interface VideoPriceEstimate {
+  cost: number;
+  pricingSource: 'price' | 'per_second_fallback';
+  estimated: boolean;
+  priceId?: string;
+}
+
+export interface CreatedVideoTask {
+  taskId: string;
+  model: string;
+  protocol: VideoProtocol;
+}
+
+export interface VideoTaskPollResult {
+  done: boolean;
+  bytes?: Uint8Array;
+  error?: string;
+}
+
 export class VideoGenerationAttemptError extends Error {
   readonly estimatedCost: number;
   readonly pricingSource = 'per_second_fallback' as const;
@@ -58,6 +77,25 @@ export class VideoGenerationAttemptError extends Error {
 
 function validMoney(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1_000_000;
+}
+
+/** Shared by the synchronous flow and the asynchronous task flow so both charge the same amount. */
+export function videoCostFor(
+  provider: ProviderRecord,
+  request: VideoGenerationRequest,
+  price?: VideoGenerationPrice | null,
+): VideoPriceEstimate {
+  if (!validMoney(request.fallbackCostPerSecond) || request.fallbackCostPerSecond <= 0) throw new Error('A positive per-second fallback price is required.');
+  const multiplier = provider.priceMultiplier ?? 1;
+  if (!Number.isFinite(multiplier) || multiplier <= 0 || multiplier > 1_000) throw new Error('Invalid provider price multiplier.');
+  for (const value of [price?.videoCostPerSecond, price?.videoCostPerSecondHd]) if (value !== undefined && !validMoney(value)) throw new Error('Invalid video model price.');
+  const rate = request.resolution === '1080P'
+    ? price?.videoCostPerSecondHd ?? price?.videoCostPerSecond
+    : price?.videoCostPerSecond;
+  const priced = rate !== undefined && rate > 0;
+  const cost = (priced ? rate! : request.fallbackCostPerSecond) * request.duration * multiplier;
+  if (!Number.isFinite(cost) || cost <= 0) throw new Error('Video generation price cannot be calculated.');
+  return { cost, pricingSource: priced ? 'price' : 'per_second_fallback', estimated: !priced, ...(priced && price?.id ? { priceId: price.id } : {}) };
 }
 
 function deepString(value: unknown, ...path: string[]): string | undefined {
@@ -162,20 +200,19 @@ async function downloadMiniMaxV2Content(provider: ProviderRecord, taskId: string
   return bytes;
 }
 
-async function generateMiniMaxV2(
+/** Creates a MiniMax V2 task and returns immediately so the caller can poll later. */
+export async function createMiniMaxV2Task(
   provider: ProviderRecord,
   request: VideoGenerationRequest,
-  fetchImpl: typeof fetch,
-  pollIntervalMs: number,
-  maxPolls: number,
-): Promise<Uint8Array> {
-  // H3 accepts 4–15 second clips; H3-Max variants start at 5 seconds.
+  fetchImpl: typeof fetch = fetch,
+): Promise<CreatedVideoTask> {
+  if (!provider.enabled || !provider.apiKey) throw new Error('Video provider is unavailable.');
+  if (!provider.models.includes(request.model)) throw new Error('Video model is not configured for this provider.');
   const minimum = /H3-(?:Max|Max-Turbo)/i.test(request.model) ? 5 : 4;
   const seconds = Math.min(15, Math.max(minimum, request.duration));
-  const headers = { authorization: `Bearer ${provider.apiKey}`, 'content-type': 'application/json', accept: 'application/json' };
   const created = await requestJson(await safeFetch(minimaxV2Endpoint(provider.baseUrl, 'video_generation'), {
     method: 'POST',
-    headers,
+    headers: { authorization: `Bearer ${provider.apiKey}`, 'content-type': 'application/json', accept: 'application/json' },
     body: JSON.stringify({
       model: request.model,
       content: [{ type: 'text', text: request.prompt }],
@@ -188,32 +225,54 @@ async function generateMiniMaxV2(
   if (statusError) throw new Error(statusError);
   const taskId = deepString(created, 'task_id') ?? deepString(created, 'task', 'id') ?? deepString(created, 'id');
   if (!taskId || !/^[\w.:-]{1,256}$/.test(taskId)) throw new Error('Video provider did not return a task id.');
+  return { taskId, model: request.model, protocol: 'minimax-v2' };
+}
 
+/** Polls one MiniMax V2 task; download happens only once the provider reports success. */
+export async function pollMiniMaxV2Task(
+  provider: ProviderRecord,
+  task: CreatedVideoTask,
+  fetchImpl: typeof fetch = fetch,
+): Promise<VideoTaskPollResult> {
+  const status = await requestJson(await safeFetch(minimaxV2Endpoint(provider.baseUrl, `query/video_generation/${encodeURIComponent(task.taskId)}`), {
+    headers: { authorization: `Bearer ${provider.apiKey}`, accept: 'application/json' },
+  }, fetchImpl, 30_000), 'Video status');
+  const body = status.task && typeof status.task === 'object' && !Array.isArray(status.task)
+    ? status.task as Record<string, unknown> : status;
+  const statusError = remoteStatusError(body) ?? remoteStatusError(status);
+  if (statusError) return { done: true, error: statusError };
+  const state = (deepString(body, 'status') ?? deepString(status, 'status') ?? '').toLowerCase();
+  const failure = deepString(body, 'error', 'message') ?? deepString(status, 'error', 'message');
+  if (failure) return { done: true, error: failure };
+  if (['failed', 'cancelled', 'canceled', 'error'].includes(state)) return { done: true, error: 'Video generation failed.' };
+  const downloadUrl = deepString(body, 'content', 'url') ?? deepString(status, 'content', 'url')
+    ?? deepString(body, 'video_url') ?? deepString(status, 'video_url');
+  if (downloadUrl) {
+    try { return { done: true, bytes: await downloadVideo(downloadUrl, fetchImpl) }; }
+    catch (reason) {
+      // Relayed result URLs can be private; fall back to the authenticated content endpoint.
+      if (!/Remote request failed \(401\)|unauthor/i.test(reason instanceof Error ? reason.message : String(reason))) throw reason;
+    }
+  }
+  if (['succeeded', 'success', 'completed', 'done'].includes(state)) {
+    return { done: true, bytes: await downloadMiniMaxV2Content(provider, task.taskId, fetchImpl) };
+  }
+  return { done: false };
+}
+
+async function generateMiniMaxV2(
+  provider: ProviderRecord,
+  request: VideoGenerationRequest,
+  fetchImpl: typeof fetch,
+  pollIntervalMs: number,
+  maxPolls: number,
+): Promise<Uint8Array> {
+  const task = await createMiniMaxV2Task(provider, request, fetchImpl);
   for (let poll = 0; poll < maxPolls; poll += 1) {
     if (poll > 0) await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
-    const status = await requestJson(await safeFetch(minimaxV2Endpoint(provider.baseUrl, `query/video_generation/${encodeURIComponent(taskId)}`), {
-      headers: { authorization: `Bearer ${provider.apiKey}`, accept: 'application/json' },
-    }, fetchImpl, 30_000), 'Video status');
-    const task = status.task && typeof status.task === 'object' && !Array.isArray(status.task)
-      ? status.task as Record<string, unknown> : status;
-    const error = remoteStatusError(task) ?? remoteStatusError(status);
-    if (error) throw new Error(error);
-    const state = (deepString(task, 'status') ?? deepString(status, 'status') ?? '').toLowerCase();
-    const failure = deepString(task, 'error', 'message') ?? deepString(status, 'error', 'message');
-    if (failure) throw new Error(failure);
-    if (['failed', 'cancelled', 'canceled', 'error'].includes(state)) throw new Error('Video generation failed.');
-    const downloadUrl = deepString(task, 'content', 'url') ?? deepString(status, 'content', 'url')
-      ?? deepString(task, 'video_url') ?? deepString(status, 'video_url');
-    if (downloadUrl) {
-      try { return await downloadVideo(downloadUrl, fetchImpl); }
-      catch (reason) {
-        // Relayed result URLs can be private; fall back to the authenticated content endpoint.
-        if (!/Remote request failed \(401\)|unauthor/i.test(reason instanceof Error ? reason.message : String(reason))) throw reason;
-      }
-    }
-    if (['succeeded', 'success', 'completed', 'done'].includes(state)) {
-      return downloadMiniMaxV2Content(provider, taskId, fetchImpl);
-    }
+    const result = await pollMiniMaxV2Task(provider, task, fetchImpl);
+    if (result.bytes) return result.bytes;
+    if (result.error) throw new Error(result.error);
   }
   throw new Error('Video generation timed out before the provider returned a file.');
 }
@@ -463,16 +522,8 @@ export async function generateVideo(
   if (!Number.isSafeInteger(request.duration) || request.duration < 1 || request.duration > 30) throw new Error('Video duration must be 1–30 seconds.');
   if (!['768P', '1080P'].includes(request.resolution)) throw new Error('Invalid video resolution.');
   if (!['minimax', 'minimax-v2', 'openai', 'veo'].includes(request.protocol)) throw new Error('Invalid video protocol.');
-  if (!validMoney(request.fallbackCostPerSecond) || request.fallbackCostPerSecond <= 0) throw new Error('A positive per-second fallback price is required.');
-  const multiplier = provider.priceMultiplier ?? 1;
-  if (!Number.isFinite(multiplier) || multiplier <= 0 || multiplier > 1_000) throw new Error('Invalid provider price multiplier.');
-  for (const value of [price?.videoCostPerSecond, price?.videoCostPerSecondHd]) if (value !== undefined && !validMoney(value)) throw new Error('Invalid video model price.');
-  const rate = request.resolution === '1080P'
-    ? price?.videoCostPerSecondHd ?? price?.videoCostPerSecond
-    : price?.videoCostPerSecond;
-  const priced = rate !== undefined && rate > 0;
-  const estimatedCost = (priced ? rate! : request.fallbackCostPerSecond) * request.duration * multiplier;
-  if (!Number.isFinite(estimatedCost) || estimatedCost <= 0) throw new Error('Video generation price cannot be calculated.');
+  const estimate = videoCostFor(provider, request, price);
+  const estimatedCost = estimate.cost;
 
   const pollIntervalMs = Number.isSafeInteger(options.pollIntervalMs) && options.pollIntervalMs! >= 0 ? options.pollIntervalMs! : DEFAULT_POLL_INTERVAL_MS;
   const maxPolls = Number.isSafeInteger(options.maxPolls) && options.maxPolls! > 0 ? options.maxPolls! : DEFAULT_MAX_POLLS;
@@ -509,11 +560,11 @@ export async function generateVideo(
       duration: request.duration,
       resolution: request.resolution,
       cost: estimatedCost,
-      pricingSource: priced ? 'price' : 'per_second_fallback',
-      estimated: !priced,
+      pricingSource: estimate.pricingSource,
+      estimated: estimate.estimated,
       model: usedModel,
       protocol: usedProtocol,
-      ...(priced && price?.id ? { priceId: price.id } : {}),
+      ...(estimate.priceId ? { priceId: estimate.priceId } : {}),
     };
   } catch (error) {
     throw new VideoGenerationAttemptError(error instanceof Error ? error.message : 'Video generation failed.', estimatedCost);

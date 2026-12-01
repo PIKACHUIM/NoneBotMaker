@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { ProviderRecord } from '../../../shared/types';
-import { generateVideo, videoApiUrl, VideoGenerationAttemptError, type VideoGenerationRequest } from './video-generation';
+import { createMiniMaxV2Task, generateVideo, pollMiniMaxV2Task, videoApiUrl, videoCostFor, VideoGenerationAttemptError, type VideoGenerationRequest } from './video-generation';
 
 const mp4 = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 0, 0]);
 const provider: ProviderRecord = {
@@ -75,6 +75,46 @@ describe('video generation', () => {
     const result = await generateVideo({ ...provider, baseUrl: 'https://video.example/v1', models: ['MiniMax-H3'] },
       { ...request, protocol: 'minimax-v2' }, null, fetchImpl, { pollIntervalMs: 0, maxPolls: 2 });
     expect(result.bytes).toEqual(mp4);
+  });
+
+  it('creates MiniMax V2 tasks separately and polls until the render finishes', async () => {
+    let polls = 0;
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('cloudflare-dns.com')) return dns();
+      if (url === 'https://video.example/v2/video_generation') return json({ task_id: 'async-1' });
+      if (url === 'https://video.example/v2/query/video_generation/async-1') {
+        polls += 1;
+        return polls === 1 ? json({ task: { status: 'processing' } }) : json({ task: { status: 'succeeded', content: { url: 'https://cdn.example.com/async.mp4' } } });
+      }
+      if (url === 'https://cdn.example.com/async.mp4') return new Response(mp4, { headers: { 'content-type': 'video/mp4' } });
+      throw new Error(`Unexpected URL ${url}`);
+    });
+    const asyncProvider = { ...provider, baseUrl: 'https://video.example/v1' };
+    const task = await createMiniMaxV2Task(asyncProvider, { ...request, protocol: 'minimax-v2', duration: 10 }, fetchImpl);
+    expect(task).toEqual({ taskId: 'async-1', model: 'MiniMax-H3', protocol: 'minimax-v2' });
+    await expect(pollMiniMaxV2Task(asyncProvider, task, fetchImpl)).resolves.toEqual({ done: false });
+    await expect(pollMiniMaxV2Task(asyncProvider, task, fetchImpl)).resolves.toEqual({ done: true, bytes: mp4 });
+  });
+
+  it('reports a failed MiniMax V2 task without downloading anything', async () => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('cloudflare-dns.com')) return dns();
+      if (url === 'https://video.example/v2/query/video_generation/bad-1') return json({ task: { status: 'failed', error: { message: 'content rejected' } } });
+      throw new Error(`Unexpected URL ${url}`);
+    });
+    await expect(pollMiniMaxV2Task({ ...provider, baseUrl: 'https://video.example/v1' },
+      { taskId: 'bad-1', model: 'MiniMax-H3', protocol: 'minimax-v2' }, fetchImpl))
+      .resolves.toEqual({ done: true, error: 'content rejected' });
+  });
+
+  it('prices asynchronous tasks with the same per-second rules as the synchronous flow', () => {
+    expect(videoCostFor(provider, request, { id: 'h3', videoCostPerSecond: 0.08, videoCostPerSecondHd: 0.13 }))
+      .toEqual({ cost: 0.48, pricingSource: 'price', estimated: false, priceId: 'h3' });
+    expect(videoCostFor(provider, request, null))
+      .toMatchObject({ cost: expect.closeTo(1.2), pricingSource: 'per_second_fallback', estimated: true });
+    expect(() => videoCostFor({ ...provider, priceMultiplier: 0 }, request, null)).toThrow();
   });
 
   it('supports OpenAI-style /videos tasks and falls back to the per-second price for HD', async () => {
