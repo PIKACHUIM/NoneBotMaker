@@ -111,6 +111,21 @@ function chatJobErrorRetryable(error: unknown): boolean {
   return true;
 }
 
+/** 任务失败时把原因写入 records，便于没有 wrangler tail 时排查。 */
+async function recordChatJobError(bindings: RuntimeBindings, job: ChatJob, error: unknown): Promise<void> {
+  const db = bindings.DB;
+  if (!db) return;
+  const at = new Date().toISOString();
+  const value = JSON.stringify({
+    kind: job.kind, accountId: job.accountId, groupId: job.groupId, attempts: job.attempts,
+    error: (error instanceof Error ? error.message : String(error)).slice(0, 800), at,
+  });
+  try {
+    await db.prepare('INSERT INTO records (kind, id, value, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(kind, id) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
+      .bind('chat-job-error', job.id, value, at).run();
+  } catch { /* diagnostics are best effort */ }
+}
+
 /** 执行一条已领取的任务；调用方负责 complete/fail 与队列 ack。 */
 async function executeClaimedJob(bindings: RuntimeBindings, job: ChatJob, options: ChatJobExecutionOptions): Promise<void> {
   const at = options.at ?? Date.now();
@@ -155,6 +170,7 @@ export async function processChatQueueMessage(bindings: RuntimeBindings, body: u
     await completeChatJob(db, job.id, at);
     return 'done';
   } catch (error) {
+    await recordChatJobError(bindings, job, error);
     const retry = await failChatJob(db, job.id, at, MAX_CHAT_JOB_ATTEMPTS, chatJobErrorRetryable(error));
     if (retry) throw error;
     return 'done';
@@ -179,6 +195,7 @@ export async function runDueChatJobs(bindings: RuntimeBindings, at = Date.now())
       await completeChatJob(db, job.id, Date.now());
       completed += 1;
     } catch (error) {
+      await recordChatJobError(bindings, job, error);
       await failChatJob(db, job.id, Date.now(), MAX_CHAT_JOB_ATTEMPTS, chatJobErrorRetryable(error));
       failed += 1;
       console.error('Chat job execution failed.', error instanceof Error ? error.message : error);
