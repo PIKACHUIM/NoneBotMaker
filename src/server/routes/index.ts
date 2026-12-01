@@ -19,7 +19,12 @@ import { registerChatbotMemoryRoutes } from './chatbot-memories';
 import { registerCapabilitySourceRoutes } from './capability-sources';
 import { registerRuntimeSettingRoutes } from './runtime-settings';
 import { registerPublicStatusRoutes } from './public-status';
-import { isInternalSchedulePath, registerScheduleRoutes } from './schedules';
+import { registerScheduleRoutes, isInternalSchedulePath } from './schedules';
+import { createRepository } from '../storage/repository';
+import { decryptSecrets } from '../storage/secrets';
+import { completeOpenAICompatible } from '../plugins/chatbot/provider';
+import { createMiniMaxV2Task } from '../plugins/chatbot/video-generation';
+import type { ChatMessage, JsonObject, ProviderRecord } from '../../shared/types';
 
 const MANAGED_PATH = /(?:^|\/)(plugins|accounts|groups|providers|prices|skills|mcps|rules|tools|memories|policies|chatbot|logs|capability-sources|schedules|commands|extensions|settings)(?:\/|$)/;
 const AUTH_PATH = /^\/(?:api\/)?auth(?:\/|$)/;
@@ -70,6 +75,57 @@ export function createApiRouter() {
   });
 
   api.get('/health', (context) => context.json({ ok: true, service: 'nonebotmaker' }));
+
+  // TEMP DIAGNOSTIC: 验证 MiniMax V2 创建任务接口的真实延迟；诊断完成后删除。
+  api.get('/diag/video', async (context) => {
+    const token = context.req.query('token') ?? '';
+    if (!context.env.DIAG_TOKEN || token !== context.env.DIAG_TOKEN) return context.json({ error: 'unauthorized' }, 401);
+    const repository = createRepository(context.env);
+    const providers = await repository.list('providers') as unknown as ProviderRecord[];
+    const provider = providers.find((entry) => entry.name === (context.req.query('provider') ?? 'MINIMAXH3'));
+    if (!provider) return context.json({ error: 'provider_not_found' }, 404);
+    const decrypted = await decryptSecrets(provider as unknown as JsonObject, context.env) as unknown as ProviderRecord;
+    const model = context.req.query('model') ?? 'H3-768P';
+    const started = Date.now();
+    try {
+      const task = await createMiniMaxV2Task(decrypted, {
+        model, prompt: 'A calm lake at sunrise, cinematic, no text.', duration: 6,
+        resolution: '768P', protocol: 'minimax-v2', fallbackCostPerSecond: 0.4,
+      }, fetch);
+      return context.json({ ok: true, ms: Date.now() - started, task });
+    } catch (error) {
+      return context.json({ ok: false, ms: Date.now() - started, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  // TEMP DIAGNOSTIC: 对比中转在“带工具结果的第二轮”上的真实延迟；诊断完成后删除。
+  api.get('/diag/chat', async (context) => {
+    const token = context.req.query('token') ?? '';
+    if (!context.env.DIAG_TOKEN || token !== context.env.DIAG_TOKEN) return context.json({ error: 'unauthorized' }, 401);
+    const repository = createRepository(context.env);
+    const providers = await repository.list('providers') as unknown as ProviderRecord[];
+    const provider = providers.find((entry) => entry.name === (context.req.query('provider') ?? 'GPTS-PLUS'));
+    if (!provider) return context.json({ error: 'provider_not_found' }, 404);
+    const decrypted = await decryptSecrets(provider as unknown as JsonObject, context.env) as unknown as ProviderRecord;
+    const model = context.req.query('model') ?? 'gpt-6-astra';
+    const messages: ChatMessage[] = [
+      { role: 'system', content: '你是一个新闻编辑，只输出简短要点。' },
+      { role: 'user', content: '汇总今天的新闻，输出 5 条要点。' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'call_diag', type: 'function', function: { name: 'WebSearch', arguments: '{"query":"今日新闻"}' } }] },
+      { role: 'tool', tool_call_id: 'call_diag', content: JSON.stringify({ results: Array.from({ length: 6 }, (_, index) => ({
+        title: `今日新闻 ${index}`, url: `https://news.example/${index}`, snippet: '这是一条用于延迟测试的新闻摘要。'.repeat(6),
+      })) }) },
+    ];
+    const started = Date.now();
+    try {
+      const result = await completeOpenAICompatible(decrypted, {
+        model, messages, stream: true, maxTokens: 800, reasoningEffort: 'medium',
+      }, fetch, 90_000);
+      return context.json({ ok: true, ms: Date.now() - started, length: result.content.length, toolCalls: result.toolCalls.length, content: result.content.slice(0, 200) });
+    } catch (error) {
+      return context.json({ ok: false, ms: Date.now() - started, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
 
   api.post('/auth/login', async (context) => {
     if (!context.env.SYS_PASSWD) return context.json({ error: 'login_unavailable' }, 503);

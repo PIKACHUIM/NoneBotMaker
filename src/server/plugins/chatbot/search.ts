@@ -343,7 +343,7 @@ function runEngine(
                     : searxng(query, limit, baseUrl || undefined, apiKey, fetchImpl);
 }
 
-/** 并发尝试所有引擎，先返回非空结果者胜出；总耗时受 AUTO_SEARCH_BUDGET_MS 限制。 */
+/** 并发尝试引擎；新闻查询先给新闻源一个优先窗口，避免被较快的通用网页搜索抢占。 */
 async function autoSearch(
   order: WebSearchEngine[],
   query: string,
@@ -353,16 +353,22 @@ async function autoSearch(
   cx: string,
   fetchImpl: typeof fetch,
   budgetMs = AUTO_SEARCH_BUDGET_MS,
+  priorityCount = 0,
 ): Promise<WebSearchResponse> {
   const controller = new AbortController();
   const failures: string[] = [];
   let remaining = order.length;
+  const priority = Math.max(0, Math.min(priorityCount, order.length));
   const response = await new Promise<WebSearchResponse | null>((resolve) => {
     let settled = false;
+    let restStarted = false;
+    let pendingPriority = priority;
+    let waveTimer: ReturnType<typeof setTimeout> | undefined;
     const finish = (value: WebSearchResponse | null): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (waveTimer !== undefined) clearTimeout(waveTimer);
       controller.abort();
       resolve(value);
     };
@@ -370,7 +376,13 @@ async function autoSearch(
       failures.push('auto: timed out');
       finish(null);
     }, budgetMs);
-    for (const engine of order) {
+    const startRest = (): void => {
+      if (restStarted) return;
+      restStarted = true;
+      if (waveTimer !== undefined) clearTimeout(waveTimer);
+      for (const engine of order.slice(priority)) launch(engine);
+    };
+    const launch = (engine: WebSearchEngine): void => {
       runEngine(engine, query, limit, apiKey, baseUrl, cx, deadlineFetch(fetchImpl, controller.signal))
         .then((results) => {
           if (results.length) finish({ engine, query, results });
@@ -381,9 +393,16 @@ async function autoSearch(
         })
         .finally(() => {
           remaining -= 1;
+          if (pendingPriority > 0) {
+            pendingPriority -= 1;
+            if (pendingPriority === 0) startRest();
+          }
           if (remaining === 0) finish(null);
         });
-    }
+    };
+    for (const engine of order.slice(0, priority)) launch(engine);
+    if (priority === 0) startRest();
+    else waveTimer = setTimeout(startRest, 3_500);
   });
   if (response) return response;
   throw new Error(`Web search failed (${failures.join('; ')}).`);
@@ -409,10 +428,13 @@ export async function webSearch(
   if (selected === 'searxng' && !baseUrl) throw new Error('SearXNG requires a base URL in the WebSearch tool settings.');
 
   if (selected === 'auto') {
-    const order: WebSearchEngine[] = [...(isNewsQuery(text) ? ['google_news' as const, 'bing_news' as const] : []), 'duckduckgo', 'baidu', 'bing'];
+    const news = isNewsQuery(text);
+    const order: WebSearchEngine[] = news
+      ? ['google_news', 'bing_news', 'duckduckgo', 'baidu']
+      : ['duckduckgo', 'baidu', 'bing'];
     const budgetMs = typeof options.budgetMs === 'number' && Number.isFinite(options.budgetMs) && options.budgetMs >= 100 && options.budgetMs <= 60_000
       ? Math.trunc(options.budgetMs) : AUTO_SEARCH_BUDGET_MS;
-    return autoSearch(order, text, limit, apiKey, baseUrl, cx, fetchImpl, budgetMs);
+    return autoSearch(order, text, limit, apiKey, baseUrl, cx, fetchImpl, budgetMs, news ? 2 : 0);
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ENGINE_TIMEOUT_MS + 2_000);

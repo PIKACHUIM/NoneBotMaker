@@ -1041,6 +1041,12 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
     if (price?.cacheInputCostPerMillion !== undefined && (!Number.isFinite(price.cacheInputCostPerMillion) || price.cacheInputCostPerMillion < 0)) throw new Error('Cached model pricing is invalid.');
     const multiplier = provider.priceMultiplier ?? 1;
     if (!Number.isFinite(multiplier) || multiplier < 0) throw new Error('Provider price multiplier is invalid.');
+    // 中转的单个模型偶尔会长时间不返回；准备一个同供应商的快速备用模型，只在主模型超时/5xx 时切换。
+    const fallbackModel = ['gpt-5.6-terra', 'gpt-6-sol', 'glm-5.3', 'deepseek-v4.1-flash']
+      .find((candidate) => candidate !== model && (provider.models ?? []).includes(candidate));
+    const fallbackPrice = fallbackModel ? await dependencies.findPrice?.(fallbackModel, 'tokens') : undefined;
+    const fallbackInputPrice = fallbackPrice?.enabled && fallbackPrice.unit === 'tokens' ? fallbackPrice.inputCostPerMillion : undefined;
+    const fallbackOutputPrice = fallbackPrice?.enabled && fallbackPrice.unit === 'tokens' ? fallbackPrice.outputCostPerMillion : undefined;
     const reasoning = group.reasoningEffort || configString(config, 'agent_reasoning_effort');
     const reasoningEffort = ['low', 'medium', 'high'].includes(reasoning) ? reasoning as 'low' | 'medium' | 'high' : undefined;
     activity = message.isWake ? undefined : {
@@ -1063,20 +1069,38 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
       if (!(await dependencies.isWithinCostLimits(group!, now()))) throw new Error('Model budget has been reached.');
       await log('out', '', 'model_started', { model, providerId: provider!.id, messages: messages.length, tools: tools?.length ?? 0 });
       await publishActivity({ phase: 'thinking' });
-      const completion = await withTimeout(completeOpenAICompatible(provider!, { model, messages, reasoningEffort,
+      const request = { model, messages, reasoningEffort,
         stream: configBoolean(config, 'agent_stream', false),
         maxTokens: Math.trunc(configNumber(config, 'agent_max_output_tokens', 4096, 1, 131072)),
         ...(!reasoningEffort ? { temperature: configNumber(config, 'agent_temperature', 0.7, 0, 2) } : {}),
-        tools: tools?.map((entry) => entry.definition) }, fetchImpl), 70_000, 'Model request');
+        tools: tools?.map((entry) => entry.definition) };
+      let usedModel = model;
+      let usedPrice = price;
+      let usedInputPrice = inputPrice;
+      let usedOutputPrice = outputPrice;
+      let completion: ProviderChatResult;
+      try {
+        completion = await withTimeout(completeOpenAICompatible(provider!, request, fetchImpl), 55_000, 'Model request');
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const retryable = /timed?\s*out|aborted due to timeout|timeout|Remote request failed \((?:429|5\d{2})\)/i.test(message);
+        if (!retryable || !fallbackModel || fallbackInputPrice === undefined || fallbackOutputPrice === undefined || status !== 'model_completed') throw error;
+        try { await log('out', '', 'model_fallback', { from: model, to: fallbackModel, error: message }); } catch { /* best effort */ }
+        usedModel = fallbackModel;
+        usedPrice = fallbackPrice;
+        usedInputPrice = fallbackInputPrice;
+        usedOutputPrice = fallbackOutputPrice;
+        completion = await withTimeout(completeOpenAICompatible(provider!, { ...request, model: fallbackModel }, fetchImpl), 55_000, 'Fallback model request');
+      }
       const cached = Math.min(completion.promptTokens, completion.cachedPromptTokens);
-      const amount = ((completion.promptTokens - cached) * inputPrice + cached * (price?.cacheInputCostPerMillion ?? inputPrice) + completion.completionTokens * outputPrice) * multiplier / 1_000_000;
+      const amount = ((completion.promptTokens - cached) * usedInputPrice + cached * (usedPrice?.cacheInputCostPerMillion ?? usedInputPrice) + completion.completionTokens * usedOutputPrice) * multiplier / 1_000_000;
       // 计费写入不能拖住回复；超时就放过本轮，避免整个会话队列被一条慢写阻塞。
       await withTimeout(dependencies.recordGroupCost(group!, amount, now()), 5_000, 'Cost write').catch(() => undefined);
       if (completion.reasoning) {
         const reasoningSoFar = [activity?.reasoning, activityText(completion.reasoning, 6000)].filter(Boolean).join('\n\n');
         await publishActivity({ reasoning: reasoningSoFar.slice(-ACTIVITY_TEXT_LIMIT) });
       }
-      await log('out', '', status, { model, providerId: provider!.id, usage: { promptTokens: completion.promptTokens, completionTokens: completion.completionTokens, cachedPromptTokens: cached }, cost: amount, priceId: price?.id, pricingSource: price?.enabled ? 'price' : 'default', toolCalls: completion.toolCalls,
+      await log('out', '', status, { model: usedModel, ...(usedModel !== model ? { requestedModel: model } : {}), providerId: provider!.id, usage: { promptTokens: completion.promptTokens, completionTokens: completion.completionTokens, cachedPromptTokens: cached }, cost: amount, priceId: usedPrice?.id, pricingSource: usedPrice?.enabled ? 'price' : 'default', toolCalls: completion.toolCalls,
         ...(completion.reasoning ? { reasoning: activityText(completion.reasoning, 4000) } : {}) });
       return completion;
     }
