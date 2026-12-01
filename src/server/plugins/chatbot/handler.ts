@@ -214,6 +214,17 @@ function builtinCatalogId(id: string): string | undefined {
   return name ? `builtin-${name.replaceAll('_', '-')}` : undefined;
 }
 
+/** 单次存储/模型调用不能无限等待：队列是串行的，任何一次挂起都会让后续消息全部静默。 */
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise.finally(() => { if (timer !== undefined) clearTimeout(timer); }),
+    new Promise<T>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s.`)), ms);
+    }),
+  ]);
+}
+
 /** Accepts both catalog ids and legacy function-name grants from identity policies. */
 async function resolveToolRecords(
   findTool: ChatbotHandlerDependencies['findTool'],
@@ -422,7 +433,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
       if (!activity || !dependencies.setState) return;
       activity = { ...activity, ...patch, updatedAt: now() };
       state.runtimeActivity = activity as unknown as JsonObject;
-      try { await dependencies.setState(key, state); }
+      try { await withTimeout(dependencies.setState(key, state), 3_000, 'Activity state write'); }
       catch { /* Live status is best-effort and must never fail the conversation. */ }
     }
     function updateToolActivity(callId: string, name: string, patch: Partial<ChatbotActivityTool>): ChatbotActivityTool[] {
@@ -456,7 +467,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
         createdAt: at, expiresAt: at + LOG_RETENTION_DAYS * 86_400_000,
         status, details: sanitize({ conversationType: kind, messageId: incoming.id, ...details }, secrets) as JsonObject,
       };
-      await dependencies.conversationLogs.append([record]);
+      await withTimeout(dependencies.conversationLogs.append([record]), 10_000, 'Conversation log write');
     }
     async function send(text: string, replyToMessageId?: string): Promise<void> {
       if (replyToMessageId !== undefined && !permitted.some((incoming) => incoming.id === replyToMessageId)) {
@@ -1048,14 +1059,15 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
       if (!(await dependencies.isWithinCostLimits(group!, now()))) throw new Error('Model budget has been reached.');
       await log('out', '', 'model_started', { model, providerId: provider!.id, messages: messages.length, tools: tools?.length ?? 0 });
       await publishActivity({ phase: 'thinking' });
-      const completion = await completeOpenAICompatible(provider!, { model, messages, reasoningEffort,
+      const completion = await withTimeout(completeOpenAICompatible(provider!, { model, messages, reasoningEffort,
         stream: configBoolean(config, 'agent_stream', false),
         maxTokens: Math.trunc(configNumber(config, 'agent_max_output_tokens', 4096, 1, 131072)),
         ...(!reasoningEffort ? { temperature: configNumber(config, 'agent_temperature', 0.7, 0, 2) } : {}),
-        tools: tools?.map((entry) => entry.definition) }, fetchImpl);
+        tools: tools?.map((entry) => entry.definition) }, fetchImpl), 70_000, 'Model request');
       const cached = Math.min(completion.promptTokens, completion.cachedPromptTokens);
       const amount = ((completion.promptTokens - cached) * inputPrice + cached * (price?.cacheInputCostPerMillion ?? inputPrice) + completion.completionTokens * outputPrice) * multiplier / 1_000_000;
-      await dependencies.recordGroupCost(group!, amount, now());
+      // 计费写入不能拖住回复；超时就放过本轮，避免整个会话队列被一条慢写阻塞。
+      await withTimeout(dependencies.recordGroupCost(group!, amount, now()), 5_000, 'Cost write').catch(() => undefined);
       if (completion.reasoning) {
         const reasoningSoFar = [activity?.reasoning, activityText(completion.reasoning, 6000)].filter(Boolean).join('\n\n');
         await publishActivity({ reasoning: reasoningSoFar.slice(-ACTIVITY_TEXT_LIMIT) });
@@ -1555,7 +1567,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
               : completion.content;
             await send(finalReply);
           }
-          await extractConversationMemory([...history, ...additions]);
+          await withTimeout(extractConversationMemory([...history, ...additions]), 30_000, 'Memory extraction').catch(() => undefined);
           await publishActivity({ phase: 'completed', ...(lastOutboundText ? { reply: activityText(lastOutboundText, 2000) } : {}) });
           waitResumedSuccessfully = Boolean(resumeWait);
           return;
@@ -1624,19 +1636,19 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
         if (waitContinuation) {
           if (!dependencies.setState) throw new Error('Persistent chat_wait state is unavailable.');
           state.pendingAgentWait = waitContinuation;
-          await dependencies.setState(key, state);
+          await withTimeout(dependencies.setState(key, state), 10_000, 'State persist');
         }
         const completedCalls = new Set(additions.filter((entry) => entry.role === 'tool').map((entry) => entry.tool_call_id));
         const pendingCalls = additions.flatMap((entry) => entry.tool_calls ?? []).filter((call) => !completedCalls.has(call.id));
         for (const call of pendingCalls) additions.push({ role: 'tool', tool_call_id: call.id, content: 'Error: execution was interrupted; tool outcome is unknown and must not be assumed successful.' });
         const entries = storedMessages(additions, secrets);
-        if (replaced && dependencies.replaceContext) await dependencies.replaceContext(key, storedMessages([...history, ...additions], secrets));
+        if (replaced && dependencies.replaceContext) await withTimeout(dependencies.replaceContext(key, storedMessages([...history, ...additions], secrets)), 15_000, 'Context persist');
         else if (replaced) throw new Error('Context compaction requires persistent replacement support.');
-        else if (entries.length) await dependencies.appendContext?.(key, entries);
+        else if (entries.length) await withTimeout(dependencies.appendContext?.(key, entries) ?? Promise.resolve(), 15_000, 'Context persist');
         if (resumeWait && waitResumedSuccessfully && !waitContinuation) {
           if (!dependencies.setState) throw new Error('Persistent chat_wait state is unavailable.');
           delete state.pendingAgentWait;
-          await dependencies.setState(key, state);
+          await withTimeout(dependencies.setState(key, state), 10_000, 'State persist');
         }
         if (postSendLogFailed) await log('out', '', 'log_storage_error', { sentCount });
       } catch (error) {
