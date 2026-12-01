@@ -494,7 +494,7 @@ function AdminConsole({ page, view = 'status', onLogout }: { page: AdminPage; vi
   const [logsTotal, setLogsTotal] = useState(0);
   const [logsEnabled, setLogsEnabled] = useState<boolean | null>(null);
   const [logPage, setLogPage] = useState(1);
-  const [logPageSize, setLogPageSize] = useState(50);
+  const [logPageSize, setLogPageSize] = useState(20);
   const [logFilters, setLogFilters] = useState<LogFilters>({});
   const [filterForm] = Form.useForm<LogFilters>();
 
@@ -1689,7 +1689,17 @@ function ChatbotRuntimePage({ groups, accounts, onError, onNavigate, onRefresh, 
       {selectedConversation && <Button size="small" onClick={() => void refresh()}>{tr('刷新状态')}</Button>}
       {status && status.gatewayMode === 'websocket' && <Button size="small" loading={busy} onClick={() => void runControl({ action: 'reconnect' })}>{tr('重连 Gateway')}</Button>}
     </Space>}>
-      <Select className="full-width" loading={conversationLoading} value={selectedConversationKey || undefined} onChange={setSelectedConversationKey} placeholder={tr('选择账号和会话')} notFoundContent={conversationLoading ? tr('正在加载会话…') : tr('没有可管理会话')} options={conversationTargets.map((item) => ({ value: JSON.stringify([item.id, item.externalId]), label: `${item.accountName} · ${item.name || item.externalId} · ${item.conversationType === 'private' ? tr('私聊') : tr('群聊')}${item.enabled ? '' : ` · ${tr('已停用')}`} · ${item.externalId}` }))} />
+      <div className="form-grid three-cols runtime-conversation-picker">
+        <Select loading={conversationLoading} value={selectedConversation?.accountId} placeholder={tr('选择账号')} notFoundContent={conversationLoading ? tr('正在加载会话…') : tr('没有可管理会话')}
+          options={[...new Map(conversationTargets.map((item) => [item.accountId, item.accountName || item.accountId])).entries()].map(([value, label]) => ({ value, label }))}
+          onChange={(accountId: string) => { const first = conversationTargets.find((item) => item.accountId === accountId); setSelectedConversationKey(first ? JSON.stringify([first.id, first.externalId]) : ''); }} />
+        <Select loading={conversationLoading} value={selectedConversation?.id} placeholder={tr('选择群聊')} disabled={!selectedConversation}
+          options={[...new Map(conversationTargets.filter((item) => item.accountId === selectedConversation?.accountId).map((item) => [item.id, `${item.name || item.externalId} · ${item.conversationType === 'private' ? tr('私聊') : tr('群聊')}${item.enabled ? '' : ` · ${tr('已停用')}`}`])).entries()].map(([value, label]) => ({ value, label }))}
+          onChange={(groupId: string) => { const first = conversationTargets.find((item) => item.id === groupId); setSelectedConversationKey(first ? JSON.stringify([first.id, first.externalId]) : ''); }} />
+        <Select loading={conversationLoading} value={selectedConversation?.externalId} placeholder={tr('选择 ID')} disabled={!selectedConversation} showSearch
+          options={conversationTargets.filter((item) => item.id === selectedConversation?.id).map((item) => ({ value: item.externalId, label: item.externalId }))}
+          onChange={(externalId: string) => { if (selectedConversation) setSelectedConversationKey(JSON.stringify([selectedConversation.id, externalId])); }} />
+      </div>
       {conversationListError && <Alert className="runtime-empty-alert" type="error" showIcon message={tr('会话列表读取失败')} description={conversationListError} action={<Button size="small" onClick={() => onRefresh()}>{tr('重试')}</Button>} />}
       {!conversationLoading && !conversationListError && conversationTargets.length === 0 && <Alert className="runtime-empty-alert" type="info" showIcon message={tr('尚无可管理会话')} description={tr(groups.length ? '已有会话策略但缺少有效 ID，请到群聊策略补充群聊或私聊 OpenID 后刷新。' : accounts.length ? '会话列表只读取已保存的策略，不会扫描历史聊天。请添加群聊/私聊策略并填写 OpenID。' : '请先配置平台账号，再到群聊策略添加群聊/私聊并填写 OpenID。历史聊天不会自动加入此列表。')} action={<Space>
         <Button type="primary" size="small" onClick={() => onNavigate(accounts.length ? 'groups' : 'accounts')}>{tr(accounts.length ? '添加会话策略' : '配置平台账号')}</Button>
@@ -2998,6 +3008,11 @@ function LogsPage({ data, total, enabled, plugins, accounts, groups, page, pageS
       return <div className="log-group-cell"><strong>{group?.name || tr('未知会话')}</strong><small>{group?.conversationType === 'private' ? tr('私聊') : tr('群聊')}</small></div>;
     } },
     { title: label('userId', '用户 openid'), dataIndex: 'userId', key: 'userId', width: 125, render: (value: unknown) => <CopyId value={typeof value === 'string' ? value : undefined} label="user openid" /> },
+    { title: tr('模型'), key: 'model', width: 110, render: (_, row) => {
+      const model = logFieldValue(row, 'details.model');
+      if (!model) return <span className="muted">—</span>;
+      return <Tooltip title={tr('查看详细')}><span>{String(model).split('/').pop()}</span></Tooltip>;
+    } },
     { title: tr('总费用（USD）'), key: 'cost', align: 'right', width: 130, render: (_, row) => {
       const charges = Array.isArray(row.details?.charges) ? row.details.charges as Array<{ cost?: number; model?: string; usage?: unknown; pricingSource?: string; estimated?: boolean }> : [];
       const amount = row.details?.cost;
@@ -3042,7 +3057,7 @@ function LogsPage({ data, total, enabled, plugins, accounts, groups, page, pageS
         <Button size="small" danger loading={clearing} disabled={!total} icon={<DeleteOutlined />}>{tr('清除日志')}</Button>
       </Popconfirm>
     </Space></div>
-    {data.length ? <><Table<ConversationLog> rowKey="id" columns={columns} dataSource={data} pagination={false} scroll={{ x: 1050 }} className="data-table logs-table" /><div className="logs-pagination"><span>{language === 'en' ? `Page ${page} of ${Math.max(1, Math.ceil(total / pageSize))}` : `第 ${page} 页 / 共 ${Math.max(1, Math.ceil(total / pageSize))} 页`} · {total} RECORDS / 30D</span><Pagination current={page} pageSize={pageSize} total={total} showSizeChanger pageSizeOptions={['20', '50', '100']} onChange={(nextPage, nextSize) => { if (nextSize !== pageSize) onPageSize(nextSize); else onPage(nextPage); }} /></div></> : <EmptyTable title={tr('没有匹配的对话记录')} description={tr('尝试调整筛选条件，或确认服务端日志记录已启用。')} />}
+    {data.length ? <><Table<ConversationLog> rowKey="id" columns={columns} dataSource={data} pagination={false} scroll={{ x: 1050 }} className="data-table logs-table" expandable={{ expandedRowRender: (row) => <div className="log-details"><h3>{tr('详细信息')}</h3><DetailFields values={row.details ?? {}} labels={{ model: tr('模型'), providerId: tr('AI供应商'), messages: tr('上下文消息数'), tools: tr('工具数量'), reply: tr('发送内容'), charge: tr('费用'), charges: tr('费用明细') }} /></div> }} /><div className="logs-pagination"><span>{language === 'en' ? `Page ${page} of ${Math.max(1, Math.ceil(total / pageSize))}` : `第 ${page} 页 / 共 ${Math.max(1, Math.ceil(total / pageSize))} 页`} · {total} RECORDS / 30D</span><Pagination current={page} pageSize={pageSize} total={total} showSizeChanger pageSizeOptions={['20', '50', '100']} onChange={(nextPage, nextSize) => { if (nextSize !== pageSize) onPageSize(nextSize); else onPage(nextPage); }} /></div></> : <EmptyTable title={tr('没有匹配的对话记录')} description={tr('尝试调整筛选条件，或确认服务端日志记录已启用。')} />}
     <Modal open={Boolean(errorRow)} title={tr('错误详情')} width={760} onCancel={() => setErrorRow(null)}
       footer={<Space><Button icon={<CopyOutlined />} onClick={() => { void navigator.clipboard.writeText(errorText).then(() => message.success(tr('已复制'))).catch(() => message.error(tr('复制失败，请手动选择文本'))); }}>{tr('复制错误')}</Button><Button type="primary" onClick={() => setErrorRow(null)}>{tr('关闭')}</Button></Space>}>
       {errorRow && <div className="log-error-detail">

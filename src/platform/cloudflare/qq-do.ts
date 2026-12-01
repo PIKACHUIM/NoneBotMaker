@@ -362,19 +362,23 @@ export class QQGatewayDurableObject {
         requestedBy: typeof approval.requestedBy === 'string' ? approval.requestedBy : '', ...(args ? { arguments: args } : {}) }];
     }) : [];
     if (action === 'status') {
-      const activity = readRuntimeActivity(state);
-      const active = runtimeActivityIsActive(activity, this.now());
-      if (body.activityOnly === true) return Response.json({ data: { activity, active } });
-      return Response.json({ data: {
-        accountId, groupId, externalId: group.externalId, conversationType: group.conversationType ?? 'group', enabled: group.enabled,
-        connected: this.connections.get(accountId)?.socket?.readyState === WebSocket.OPEN, gatewayMode: this.env.API_METHOD === 'websocket' ? 'websocket' : 'webhook', mode: typeof state.mode === 'string' ? state.mode : configString(group.config, 'bridge_mode', 'chat'),
-        silent: state.silent === true, model: group.model, providerId: group.providerId,
-        contextMessages: (await store.getRecent(scope, 1000)).length, initialPromptPending: typeof state.initialPrompt === 'string',
-        ...(typeof state.initialPrompt === 'string' ? { initialPrompt: state.initialPrompt } : {}),
-        disabledTools: [...configIdSet(state.disabledTools)], pendingAgentWait: Boolean(state.pendingAgentWait),
-        pendingApprovals: approvals, activity, active,
-        policyIds: { dialog: group.dialogPolicyId ?? '', voice: group.voicePolicyId ?? '', identity: group.identityPolicyId ?? '' },
-      } });
+      try {
+        const activity = readRuntimeActivity(state);
+        const active = runtimeActivityIsActive(activity, this.now());
+        if (body.activityOnly === true) return Response.json({ data: { activity, active } });
+        return Response.json({ data: {
+          accountId, groupId, externalId: group.externalId, conversationType: group.conversationType ?? 'group', enabled: group.enabled,
+          connected: this.connections.get(accountId)?.socket?.readyState === WebSocket.OPEN, gatewayMode: this.env.API_METHOD === 'websocket' ? 'websocket' : 'webhook', mode: typeof state.mode === 'string' ? state.mode : configString(group.config, 'bridge_mode', 'chat'),
+          silent: state.silent === true, model: group.model, providerId: group.providerId,
+          contextMessages: (await store.getRecent(scope, 1000)).length, initialPromptPending: typeof state.initialPrompt === 'string',
+          ...(typeof state.initialPrompt === 'string' ? { initialPrompt: state.initialPrompt } : {}),
+          disabledTools: [...configIdSet(state.disabledTools)], pendingAgentWait: Boolean(state.pendingAgentWait),
+          pendingApprovals: approvals, activity, active,
+          policyIds: { dialog: group.dialogPolicyId ?? '', voice: group.voicePolicyId ?? '', identity: group.identityPolicyId ?? '' },
+        } });
+      } catch (error) {
+        return Response.json({ error: 'conversation_status_unavailable' }, { status: 503 });
+      }
     }
     if (action === 'reset') {
       if (!store.clear) return Response.json({ error: 'conversation_reset_unavailable' }, { status: 503 });
