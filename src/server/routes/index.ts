@@ -23,7 +23,9 @@ import { registerScheduleRoutes, isInternalSchedulePath } from './schedules';
 import { createRepository } from '../storage/repository';
 import { decryptSecrets } from '../storage/secrets';
 import { completeOpenAICompatible } from '../plugins/chatbot/provider';
-import { createMiniMaxV2Task } from '../plugins/chatbot/video-generation';
+import { createMiniMaxV2Task, pollMiniMaxV2Task } from '../plugins/chatbot/video-generation';
+import { searchLyrics } from '../plugins/chatbot/lyrics';
+import { webSearch } from '../plugins/chatbot/search';
 import type { ChatMessage, JsonObject, ProviderRecord } from '../../shared/types';
 
 const MANAGED_PATH = /(?:^|\/)(plugins|accounts|groups|providers|prices|skills|mcps|rules|tools|memories|policies|chatbot|logs|capability-sources|schedules|commands|extensions|settings)(?:\/|$)/;
@@ -87,12 +89,69 @@ export function createApiRouter() {
     const decrypted = await decryptSecrets(provider as unknown as JsonObject, context.env) as unknown as ProviderRecord;
     const model = context.req.query('model') ?? 'H3-768P';
     const started = Date.now();
+    const taskId = context.req.query('taskId');
+    if (taskId) {
+      try {
+        const result = await pollMiniMaxV2Task(decrypted, { taskId, model, protocol: 'minimax-v2' }, fetch);
+        return context.json({ ok: true, ms: Date.now() - started, done: result.done, bytes: result.bytes?.byteLength, error: result.error });
+      } catch (error) {
+        return context.json({ ok: false, ms: Date.now() - started, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
     try {
       const task = await createMiniMaxV2Task(decrypted, {
         model, prompt: 'A calm lake at sunrise, cinematic, no text.', duration: 6,
         resolution: '768P', protocol: 'minimax-v2', fallbackCostPerSecond: 0.4,
       }, fetch);
       return context.json({ ok: true, ms: Date.now() - started, task });
+    } catch (error) {
+      return context.json({ ok: false, ms: Date.now() - started, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  api.get('/diag/netease', async (context) => {
+    const token = context.req.query('token') ?? '';
+    if (!context.env.DIAG_TOKEN || token !== context.env.DIAG_TOKEN) return context.json({ error: 'unauthorized' }, 401);
+    const q = encodeURIComponent(context.req.query('q') || '我曾经爱过你');
+    const endpoints = [
+      `https://music.163.com/api/search/get/web?s=${q}&type=1&limit=5`,
+      `https://music.163.com/api/cloudsearch/pc?s=${q}&type=1&limit=5`,
+      `https://music.163.com/api/search/get?s=${q}&type=1&limit=5`,
+    ];
+    const results: Array<Record<string, unknown>> = [];
+    const headers = { 'user-agent': 'Mozilla/5.0', referer: 'https://music.163.com/' };
+    for (const endpoint of endpoints) {
+      const started = Date.now();
+      try {
+        const response = await fetch(endpoint, { headers, signal: AbortSignal.timeout(8_000) });
+        results.push({ endpoint, status: response.status, type: response.headers.get('content-type'), ms: Date.now() - started, body: (await response.text()).slice(0, 300) });
+      } catch (error) {
+        results.push({ endpoint, ms: Date.now() - started, error: error instanceof Error ? error.message : String(error) });
+      }
+    }
+    return context.json({ results });
+  });
+
+  // TEMP DIAGNOSTIC: 验证线上网络能否拿到新闻与歌词；诊断完成后删除。
+  api.get('/diag/search', async (context) => {
+    const token = context.req.query('token') ?? '';
+    if (!context.env.DIAG_TOKEN || token !== context.env.DIAG_TOKEN) return context.json({ error: 'unauthorized' }, 401);
+    const started = Date.now();
+    try {
+      const result = await webSearch(context.req.query('q') || '今日新闻', { engine: 'auto', limit: 6 }, fetch);
+      return context.json({ ok: true, ms: Date.now() - started, engine: result.engine, results: result.results.map((item) => item.title) });
+    } catch (error) {
+      return context.json({ ok: false, ms: Date.now() - started, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  api.get('/diag/lyrics', async (context) => {
+    const token = context.req.query('token') ?? '';
+    if (!context.env.DIAG_TOKEN || token !== context.env.DIAG_TOKEN) return context.json({ error: 'unauthorized' }, 401);
+    const started = Date.now();
+    try {
+      const matches = await searchLyrics(context.req.query('title') || '', context.req.query('artist') || '', fetch);
+      return context.json({ ok: true, ms: Date.now() - started, matches: matches.map((item) => ({ title: item.title, artist: item.artist, synced: Boolean(item.syncedLyrics), plain: (item.plainLyrics ?? '').length, translation: (item.translation ?? '').length })) });
     } catch (error) {
       return context.json({ ok: false, ms: Date.now() - started, error: error instanceof Error ? error.message : String(error) });
     }
