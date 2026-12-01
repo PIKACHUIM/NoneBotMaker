@@ -313,14 +313,16 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
       const allowed = configIdSet(config.bridge_allowed_private);
       if (allowed.size && !allowed.has(message.userId)) return;
     }
-    const state = await dependencies.getState?.(key) ?? {};
+    let state: JsonObject = {};
+    try { state = await withTimeout(dependencies.getState?.(key) ?? Promise.resolve({}), 5_000, 'State read'); }
+    catch { /* 状态读取卡住时用空状态继续，避免整条消息队列静默。 */ }
     const pendingWait = validAgentWait(state.pendingAgentWait, now());
     const isChatCommand = /^\/(?:approve|reject|approvals|approval|tools|wake|slang|voice|reset|status|mode|memory|save|role|silent|active|prompt|openid|help)\b/i.test(message.text.trim());
     let resumeWait = !message.isWake && !isChatCommand ? pendingWait ?? undefined : undefined;
     if (pendingWait?.requestMessageId === message.id) return;
     if (state.pendingAgentWait !== undefined && !pendingWait) {
       delete state.pendingAgentWait;
-      await dependencies.setState?.(key, state);
+      await withTimeout(dependencies.setState?.(key, state) ?? Promise.resolve(), 5_000, 'State write').catch(() => undefined);
     }
     const mode = typeof state.mode === 'string' ? state.mode : configString(config, 'bridge_mode', 'chat');
     let permitted = batch.filter((incoming) => incoming.accountId === account.account.id && incoming.groupId === message.groupId &&
