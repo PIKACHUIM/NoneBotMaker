@@ -44,7 +44,12 @@ async function enqueueDurableObject(account: QQAccountContext, message: QQGroupM
  * 消息先落 D1 chat_jobs，再投 Queue。
  * 这样 Queue 绑定缺失或投递失败时 Cron 仍能捡起任务，QQ 也不会因重投产生重复回复。
  */
-async function enqueueD1Fallback(account: QQAccountContext, message: QQGroupMessage, bindings: RuntimeBindings): Promise<FallbackResult> {
+async function enqueueD1Fallback(
+  account: QQAccountContext,
+  message: QQGroupMessage,
+  bindings: RuntimeBindings,
+  useQueue: boolean,
+): Promise<FallbackResult> {
   const db = bindings.DB;
   if (!db) return { ok: false, error: 'd1_unavailable' };
   const jobId = `turn:${account.account.id}:${message.eventId ?? message.id}`;
@@ -62,7 +67,7 @@ async function enqueueD1Fallback(account: QQAccountContext, message: QQGroupMess
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : 'job_store_unavailable' };
   }
-  const queue = bindings.MESSAGE_QUEUE;
+  const queue = useQueue ? bindings.MESSAGE_QUEUE : undefined;
   if (!queue?.send) return { ok: true, mode: 'cron' };
   try {
     await queue.send({ kind: 'turn', jobId }, { delaySeconds: 0 });
@@ -222,7 +227,7 @@ export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
           capHit = durable.capHit;
         }
         // DO 无额度、绑定缺失或临时失败时，先落 D1 再尝试 Queue；Cron 会在两者都不可用时兜底。
-        const fallback = await enqueueD1Fallback(account, message, bindings);
+        const fallback = await enqueueD1Fallback(account, message, bindings, transport !== 'cron');
         if (fallback.ok) {
           await recordWebhookEvent(bindings, {
             event: 'message', appId: account.appId, account: account.account.id, group: message.groupId, user: message.userId,

@@ -2,6 +2,7 @@ import type { RuntimeBindings } from '../shared/types';
 import type { QQAccountContext, QQGroupMessage } from './protocols/qq/types';
 import { resolveQQAccountById } from './protocols/qq/accounts';
 import { sendChatMedia, sendChatText } from './protocols/sender';
+import { resolveMessageTransport } from './runtime-settings';
 import { createPersistentChatbotStores, createStoredChatbotHandler } from './plugins/chatbot/runtime';
 import type { ChatbotHandlerDependencies } from './plugins/chatbot/handler';
 import {
@@ -166,7 +167,8 @@ export async function processChatQueueMessage(bindings: RuntimeBindings, body: u
     return 'deferred';
   }
   try {
-    await executeClaimedJob(bindings, job, { useQueue: true, at });
+    const useQueue = (await resolveMessageTransport(bindings)) !== 'cron' && Boolean(bindings.MESSAGE_QUEUE);
+    await executeClaimedJob(bindings, job, { useQueue, at });
     await completeChatJob(db, job.id, at);
     return 'done';
   } catch (error) {
@@ -185,7 +187,8 @@ export async function runDueChatJobs(bindings: RuntimeBindings, at = Date.now())
   const db = bindings.DB;
   if (!db) return { claimed: 0, completed: 0, failed: 0 };
   await reclaimStaleChatJobs(db, at);
-  const useQueue = Boolean(bindings.MESSAGE_QUEUE);
+  const transport = await resolveMessageTransport(bindings);
+  const useQueue = transport !== 'cron' && Boolean(bindings.MESSAGE_QUEUE);
   const jobs = await claimDueChatJobs(db, at, MAX_SWEEP_JOBS);
   let completed = 0;
   let failed = 0;

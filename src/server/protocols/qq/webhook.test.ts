@@ -205,9 +205,11 @@ describe('QQ webhook', () => {
 
   it('stores a D1 job without a queue binding when the transport is cron', async () => {
     const { database, db } = transportDb('cron');
-    const bindings = { PLATFORM: 'cloudflare', DB: db } as unknown as RuntimeBindings;
+    const send = vi.fn(async () => undefined);
+    const bindings = { PLATFORM: 'cloudflare', DB: db, MESSAGE_QUEUE: { send } } as unknown as RuntimeBindings;
     const response = await dispatchSigned(createQQWebhookRouter({ resolveAccount: async () => ({ ...account, appSecret: 'canonical-secret' }), handleMessage: vi.fn() }), bindings);
     expect(response.status).toBe(200);
+    expect(send).not.toHaveBeenCalled();
     expect(database.prepare('SELECT status FROM chat_jobs WHERE id = ?').get('turn:account-1:e')).toEqual({ status: 'pending' });
   });
 
