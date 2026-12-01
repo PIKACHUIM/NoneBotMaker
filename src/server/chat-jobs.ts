@@ -88,7 +88,7 @@ export async function claimChatJob(db: D1DatabaseLike, id: string, at = Date.now
 /** Cron 每分钟领取到期任务；UPDATE ... RETURNING 保证同一条任务只会被一个执行者拿到。 */
 export async function claimDueChatJobs(db: D1DatabaseLike, at = Date.now(), limit = 3): Promise<ChatJob[]> {
   const result = await db.prepare(
-    "UPDATE chat_jobs SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE id IN (SELECT id FROM chat_jobs WHERE status = 'pending' AND due_at <= ? ORDER BY due_at ASC LIMIT ?) RETURNING *",
+    "UPDATE chat_jobs SET status = 'running', attempts = attempts + 1, updated_at = ? WHERE id IN (SELECT id FROM chat_jobs WHERE status = 'pending' AND due_at <= ? ORDER BY due_at ASC, created_at ASC, id ASC LIMIT ?) RETURNING *",
   ).bind(at, at, limit).all<ChatJobRow>();
   return (result.results ?? []).map(toJob);
 }

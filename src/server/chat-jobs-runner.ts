@@ -40,7 +40,7 @@ export interface ChatJobExecutionOptions {
 export function parseChatQueueMessage(value: unknown): ChatQueueMessage | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
   const body = value as { kind?: unknown; jobId?: unknown };
-  if ((body.kind !== 'turn' && body.kind !== 'wake') || typeof body.jobId !== 'string' || !body.jobId || body.jobId.length > 256) return null;
+  if ((body.kind !== 'turn' && body.kind !== 'wake') || typeof body.jobId !== 'string' || !body.jobId || body.jobId.length > 1024) return null;
   return { kind: body.kind, jobId: body.jobId };
 }
 
