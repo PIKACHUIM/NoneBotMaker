@@ -1156,6 +1156,29 @@ describe('createChatbotHandler', () => {
     expect(sendMedia).toHaveBeenCalledOnce();
   });
 
+  it('synthesizes the model reply when the model skips chat_tts for a singing request', async () => {
+    const speechProvider: ProviderRecord = {
+      ...provider, id: 'speech-provider', name: 'Fish Audio', baseUrl: 'https://speech.example/v1', apiKey: 'speech-secret',
+    };
+    const applicationFetch = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith('/tts')) return new Response(new Uint8Array([0x49, 0x44, 0x33, 0, 0]), { headers: { 'content-type': 'audio/mpeg' } });
+      return Response.json({ choices: [{ message: { content: '♫ 雪落在湖面 ♫' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } });
+    });
+    const sendMedia = vi.fn(async () => undefined);
+    const { deps, sentReplies } = dependencies({
+      fetch: applicationFetch, sendMedia, setState: vi.fn(async () => undefined),
+      findProvider: vi.fn(async (id) => id === speechProvider.id ? speechProvider : provider),
+      findPrice: vi.fn(async (model, unit) => ({ id: unit!, name: model, model, unit: unit!, currency: 'USD' as const, enabled: true, inputCostPerMillion: 0, outputCostPerMillion: 0, createdAt: '', updatedAt: '' })),
+    });
+    await createChatbotHandler(deps)({ ...account, pluginConfig: {
+      voice_model: 's2.1-pro-free', voice_provider_id: 'speech-provider', voice_protocol: 'fish', voice_id: '',
+    } }, message({ text: '唱首歌' }));
+    const call = applicationFetch.mock.calls.find(([url]) => String(url).endsWith('/tts'))!;
+    expect(JSON.parse(String(call[1]?.body))).toMatchObject({ text: '[singing] ♫ 雪落在湖面 ♫' });
+    expect(sendMedia).toHaveBeenCalledOnce();
+    expect(sentReplies).toEqual([]);
+  });
+
   it('does not expose TTS without persistent voice-send limits', async () => {
     const { deps, fetch } = dependencies({ sendMedia: vi.fn(async () => undefined), findProvider: vi.fn(async () => ({ ...provider, mediaCapabilities: ['speech' as const] })),
       findPrice: vi.fn(async (_model, unit) => ({ id: 'speech-price', name: 'Speech', model: 'tts-1', unit: unit!, currency: 'USD' as const, enabled: true, inputCostPerMillion: 10, outputCostPerMillion: 2, createdAt: '', updatedAt: '' })) });

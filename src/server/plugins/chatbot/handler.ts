@@ -1239,6 +1239,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
         try { await log('out', `[${type}附件]`, 'sent', { seq, media: { type, contentType, size: bytes.byteLength } }); } catch { postSendLogFailed = true; }
         return 'media sent';
       }));
+      let speechSender: ((text: string) => Promise<void>) | undefined;
       const voiceModel = configString(config, 'voice_model').trim();
       const speechProviderId = voiceModel ? configString(config, 'voice_provider_id').trim() : '';
       const speechProvider = speechProviderId ? await dependencies.findProvider(speechProviderId) : provider;
@@ -1252,14 +1253,15 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
           const speechDescription = speechIntent === 'singing'
             ? '用户已明确要求唱歌；请把歌词作为 text 合成并发送当前会话的语音。'
             : '用户已明确要求语音，仅合成并发送当前会话的语音回复。';
-          tools.push(tool('chat_tts', speechDescription, { text: { type: 'string', minLength: 1, maxLength: Math.trunc(configNumber(config, 'voice_max_text_chars', 500, 1, 4096)) } }, ['text'], async (args) => {
+          const speechMaxChars = Math.trunc(configNumber(config, 'voice_max_text_chars', 500, 1, 4096));
+          const sendSpeech = async (text: string): Promise<void> => {
             if (!explicitSpeechRequest || !(await dependencies.isWithinCostLimits(group, now()))) throw new Error('Speech request is not authorized or budget was reached.');
             assertVoiceSendCapacity();
-            const rawSpeechText = String(args.text);
+            const rawSpeechText = Array.from(text).slice(0, speechMaxChars).join('');
             const speechProtocol = speechProtocolFor(voiceModel, configString(config, 'voice_protocol', 'auto'), speechProvider.baseUrl);
             const speechInput = speechIntent === 'singing' && speechProtocol === 'fish' && voiceModel.toLowerCase() !== 's1' && !/^\s*\[singing\]/i.test(rawSpeechText)
               ? `[singing] ${rawSpeechText}` : rawSpeechText;
-            const speech = await createSpeech(speechProvider, { model: voiceModel, input: speechInput, voice: configString(config, 'voice_id', ''), speed: configNumber(config, 'voice_speed', 1, 0.25, 4), protocol: configString(config, 'voice_protocol', 'auto') as 'auto' | 'openai' | 'gemini' | 'minimax' | 'fish', maxBytes: Math.trunc(configNumber(config, 'voice_max_bytes', 5 * 1024 * 1024, 1024, 5 * 1024 * 1024)), maxTextChars: Math.trunc(configNumber(config, 'voice_max_text_chars', 500, 1, 4096)) }, fetchImpl);
+            const speech = await createSpeech(speechProvider, { model: voiceModel, input: speechInput, voice: configString(config, 'voice_id', ''), speed: configNumber(config, 'voice_speed', 1, 0.25, 4), protocol: configString(config, 'voice_protocol', 'auto') as 'auto' | 'openai' | 'gemini' | 'minimax' | 'fish', maxBytes: Math.trunc(configNumber(config, 'voice_max_bytes', 5 * 1024 * 1024, 1024, 5 * 1024 * 1024)), maxTextChars: speechMaxChars }, fetchImpl);
             const amount = speech.inputCharacters * speechPrice.inputCostPerMillion * speechMultiplier / 1_000_000;
             await dependencies.recordGroupCost(group, amount, now());
             await log('out', '', 'speech_completed', { model: speech.model, requestedModel: voiceModel, providerId: speechProvider.id, protocol: configString(config, 'voice_protocol', 'auto'), priceId: speechPrice.id, usage: { unit: 'characters', inputCharacters: speech.inputCharacters }, cost: amount, media: { type: 'audio', contentType: speech.contentType, size: speech.bytes.byteLength } });
@@ -1270,6 +1272,10 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
             toolSendSucceeded = true;
             await markVoiceSent();
             try { await log('out', '[语音回复]', 'sent', { seq, media: { type: 'audio', contentType: speech.contentType, size: speech.bytes.byteLength } }); } catch { postSendLogFailed = true; }
+          };
+          speechSender = sendSpeech;
+          tools.push(tool('chat_tts', speechDescription, { text: { type: 'string', minLength: 1, maxLength: speechMaxChars } }, ['text'], async (args) => {
+            await sendSpeech(String(args.text));
             return 'speech sent';
           }));
         } else await log('out', '', 'speech_unpriced', { model: voiceModel, requiredUnit: 'characters' });
@@ -1327,6 +1333,11 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
         additions.push({ role: 'assistant', content: completion.content, ...(completion.toolCalls.length ? { tool_calls: completion.toolCalls } : {}) });
         if (!completion.toolCalls.length) {
           await log('out', '', 'completed', { turns: turn + 1 });
+          const replyText = completion.content.trim();
+          if (speechIntent && speechSender && !toolSendSucceeded && replyText && replyText !== '[SILENT]') {
+            try { await speechSender(replyText); }
+            catch (error) { await log('out', '', 'speech_fallback_failed', { error: error instanceof Error ? error.message : 'Speech fallback failed.' }); }
+          }
           if (!toolSendSucceeded && mode !== 'reserved2' && completion.content.trim() && !(mode === 'reserved' && completion.content.trim() === '[SILENT]')) {
             const showReasoning = configBoolean(config, 'agent_show_reasoning', false);
             const reasoningReply = (activity?.reasoning ?? '').trim();
