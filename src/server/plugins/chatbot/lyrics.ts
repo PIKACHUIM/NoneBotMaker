@@ -58,7 +58,7 @@ export async function searchLyrics(title: string, artist = '', fetchImpl: typeof
   if (!query || query.length > 200) throw new Error('Lyrics query must be between 1 and 200 characters.');
   const response = await safeFetch(`${LYRICS_ENDPOINT}?q=${encodeURIComponent(query)}`, {
     headers: { accept: 'application/json' },
-  }, fetchImpl, 12_000);
+  }, fetchImpl, 6_000);
   const contentType = (response.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
   if (contentType !== 'application/json') {
     await response.body?.cancel();
