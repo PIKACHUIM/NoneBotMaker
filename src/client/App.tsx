@@ -42,6 +42,7 @@ import {
   CodeOutlined,
   CloudServerOutlined,
   CopyOutlined,
+  DashboardOutlined,
   DatabaseOutlined,
   DeleteOutlined,
   DesktopOutlined,
@@ -111,6 +112,7 @@ import { IMAGE_MODEL_PRICE_CHECKED_AT, MEDIA_MODEL_PRICE_CHECKED_AT, MODEL_PRICE
 import { LanguageProvider, useI18n } from './i18n';
 import { ThemeProvider, useTheme, type ThemeMode } from './theme';
 import { ApiError, api } from './api';
+import type { PublicStatus } from './api';
 import type { CapabilitySourceItem, ChatbotConversationStatus, ChatbotConversationStats, ChatbotConversationStatsPoint, ChatbotConversationSummary, ChatbotMemeSummary, ChatbotSlangCandidate, ChatbotVoiceSummary, ChatbotWake, ConversationMemoryItem, ConversationMemoryInput } from './api';
 
 const { Title, Text, Paragraph } = Typography;
@@ -118,7 +120,7 @@ const { Sider, Content } = Layout;
 
 type AdminPage = 'overview' | 'plugins' | 'accounts' | 'groups' | 'conversations' | 'providers' | 'prices' | 'budgets' | 'identities' | 'dialogs' | 'voices' | 'memory-policies' | 'skills' | 'mcps' | 'rules' | 'tools' | 'schedules' | 'commands' | 'extensions' | 'access';
 type ConversationView = 'status' | 'approvals' | 'logs' | 'statistics' | 'memories';
-type Route = { kind: 'home' } | { kind: 'login' } | { kind: 'setup' } | { kind: 'admin'; page: AdminPage; view?: ConversationView };
+type Route = { kind: 'home' } | { kind: 'login' } | { kind: 'setup' } | { kind: 'status' } | { kind: 'admin'; page: AdminPage; view?: ConversationView };
 type LibraryData = Record<LibraryKind, LibraryRecord[]>;
 type LogFilters = { q?: string; pluginId?: string; openid?: string; accountId?: string; groupId?: string; from?: string; to?: string };
 
@@ -143,7 +145,7 @@ const pageTitles: Record<AdminPage, { title: string; eyebrow: string; descriptio
   schedules: { title: '定时任务', eyebrow: 'RUNTIME / SCHEDULES', description: '按 Cron 表达式定时发送消息、触发提示词、命令或扩展插件。' },
   commands: { title: '命令管理', eyebrow: 'RUNTIME / COMMANDS', description: '查看内置命令，并添加提示词命令或插件命令。' },
   extensions: { title: '扩展插件', eyebrow: 'RUNTIME / EXTENSIONS', description: '通过 HTTP 或自定义 JavaScript 扩展群聊行为。' },
-  access: { title: '接入模式', eyebrow: 'RUNTIME / ACCESS', description: '选择 QQ 事件接收方式；这里的值优先于部署变量 API_METHOD。' },
+  access: { title: '接入模式', eyebrow: 'RUNTIME / ACCESS', description: '选择 QQ 事件接收方式，并控制公开监控面板。' },
 };
 
 const SKILL_HUB_OPTIONS = [
@@ -157,6 +159,7 @@ function currentRoute(): Route {
   if (path) {
     if (path === '/setup') return { kind: 'setup' };
     if (path === '/login') return { kind: 'login' };
+    if (path === '/status') return { kind: 'status' };
     if (path.startsWith('/admin')) {
       const [, , requestedPage, requestedView] = path.split('/');
       const valid = (Object.keys(pageTitles) as AdminPage[]).filter((page) => page !== 'plugins') as AdminPage[];
@@ -167,7 +170,7 @@ function currentRoute(): Route {
     return { kind: 'home' };
   }
   const pathname = window.location.pathname.replace(/\/+$/, '') || '/';
-  return pathname === '/setup' ? { kind: 'setup' } : { kind: 'home' };
+  return pathname === '/setup' ? { kind: 'setup' } : pathname === '/status' ? { kind: 'status' } : { kind: 'home' };
 }
 
 function go(path: string) {
@@ -245,8 +248,8 @@ function LandingPage() {
       <section className="landing-hero">
         <div className="hero-copy">
           <div className="eyebrow"><span className="eyebrow-line" /> SERVERLESS BOT STUDIO <span className="eyebrow-index">01 / 04</span></div>
-          <h1>把机器人运行时，<br /><span>交还给你。</span></h1>
-          <p className="hero-lead">在一个控制台中编排插件、平台账号与群聊策略。面向边缘环境构建，配置随部署运行。</p>
+          <h1>NoneBotMaker<br /><span>自托管机器人管理台</span></h1>
+          <p className="hero-lead">管理插件、平台账号和群聊策略，可部署到 Cloudflare Workers、EdgeOne 和阿里云 ESA。</p>
           <div className="hero-actions">
             <Button type="primary" size="large" icon={<LoginOutlined />} href="#/login">进入管理台</Button>
             <a className="text-link" href="https://github.com/PIKACHUIM/NoneBotMaker" target="_blank" rel="noreferrer"><GithubOutlined /> 查看开源项目 <ArrowRightOutlined /></a>
@@ -274,7 +277,7 @@ function LandingPage() {
       </section>
 
       <section className="landing-strip" id="features" aria-label="核心能力">
-        <div className="strip-heading"><span>一个工作面</span><span>三层控制</span></div>
+        <div className="strip-heading"><span>平台能力</span></div>
         <article><span className="feature-index">A / EXTENSION</span><CodeOutlined /><h2>插件可控</h2><p>插件、实例与群聊策略分层管理，启停状态一目了然。</p></article>
         <article><span className="feature-index">B / INTELLIGENCE</span><ThunderboltOutlined /><h2>模型可换</h2><p>为每个群聊选择供应商与模型，成本参数独立配置。</p></article>
         <article><span className="feature-index">C / EDGE</span><CloudServerOutlined /><h2>边缘部署</h2><p>围绕 Serverless 运行设计，让配置与运行环境保持贴近。</p></article>
@@ -309,7 +312,7 @@ function LoginPage({ onSuccess }: { onSuccess: () => void }) {
       <div className="login-layout">
         <section className="login-context">
           <div className="eyebrow"><span className="eyebrow-line" /> AUTHENTICATED ACCESS <span className="eyebrow-index">ADMIN / 01</span></div>
-          <h1>运行控制，<br /><span>从这里开始。</span></h1>
+          <h1>NoneBotMaker<br /><span>管理台</span></h1>
           <p>管理插件、机器人账号与群聊 AI 策略。所有配置通过服务端接口持久化。</p>
           <div className="login-seal"><SafetyCertificateOutlined /><span>仅授权管理员可访问</span><small>SESSION / HTTP-ONLY COOKIE</small></div>
         </section>
@@ -393,7 +396,7 @@ function SetupPage() {
       <div className="login-layout setup-layout">
         <section className="login-context">
           <div className="eyebrow"><span className="eyebrow-line" /> SYSTEM BOOTSTRAP <span className="eyebrow-index">SETUP / 00</span></div>
-          <h1>初始化<br /><span>数据平面。</span></h1>
+          <h1>初始化<br /><span>数据库</span></h1>
           <p>首次部署需要把基础表结构与迁移记录写入 D1。初始化脚本可重复执行，不会清空已有配置或对话数据。</p>
           <div className="setup-facts">
             <div><span>STORAGE</span><strong>D1 / SQLITE</strong></div>
@@ -1070,6 +1073,8 @@ function AccessModePage({ onError }: { onError: (reason: unknown) => void }) {
   const [method, setMethod] = useState<'webhook' | 'websocket'>('webhook');
   const [envMethod, setEnvMethod] = useState<'webhook' | 'websocket'>('webhook');
   const [source, setSource] = useState<'setting' | 'env'>('env');
+  const [statusPage, setStatusPage] = useState(false);
+  const [statusSaving, setStatusSaving] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -1079,6 +1084,7 @@ function AccessModePage({ onError }: { onError: (reason: unknown) => void }) {
         setMethod(value.apiMethod);
         setEnvMethod(value.envMethod);
         setSource(value.source);
+        setStatusPage(value.statusPage);
       })
       .catch(onError)
       .finally(() => { if (active) setLoading(false); });
@@ -1099,7 +1105,20 @@ function AccessModePage({ onError }: { onError: (reason: unknown) => void }) {
     }
   };
 
+  const toggleStatusPage = async (next: boolean) => {
+    setStatusSaving(true);
+    try {
+      setStatusPage(await api.saveStatusPage(next));
+    } catch (reason) {
+      onError(reason);
+    } finally {
+      setStatusSaving(false);
+    }
+  };
+  const statusUrl = `${window.location.origin}/#/status`;
+
   return (
+    <Space direction="vertical" size={18} style={{ width: '100%' }}>
     <Card className="data-card">
       {loading ? <Skeleton active /> : (
         <Space direction="vertical" size={18} style={{ width: '100%' }}>
@@ -1121,6 +1140,17 @@ function AccessModePage({ onError }: { onError: (reason: unknown) => void }) {
         </Space>
       )}
     </Card>
+    <Card className="data-card status-page-card" title={tr('公开监控面板')}>
+      {loading ? <Skeleton active paragraph={{ rows: 2 }} /> : <div className="inline-setting">
+        <div className="inline-setting-copy">
+          <strong>{tr('允许未登录访问运行状态')}</strong>
+          <small>{tr('只显示服务状态、数量统计和近 24 小时消息量，不显示账号名、群号、模型地址、密钥、聊天内容和费用。')}</small>
+          {statusPage && <a className="status-page-link" href="#/status" target="_blank" rel="noreferrer">{statusUrl} <ArrowUpOutlined /></a>}
+        </div>
+        <Switch checked={statusPage} loading={statusSaving} onChange={(value) => void toggleStatusPage(value)} aria-label={tr('公开监控面板')} />
+      </div>}
+    </Card>
+    </Space>
   );
 }
 
@@ -1141,7 +1171,7 @@ function OverviewPage({ accounts, groups, providers, policies, onNavigate }: {
   return (
     <div className="overview-page">
       <section className="overview-banner">
-        <div><span className="banner-label"><span className="online-dot" /> CONFIGURATION PLANE / ONLINE</span><h2>{tr('按顺序配置，跑通第一条消息。')}</h2><p>{tr('先配置供应商和身份、对话策略，再建账号并为群聊选择策略。')}</p></div>
+        <div><span className="banner-label"><span className="online-dot" /> CONFIGURATION PLANE / ONLINE</span><h2>{tr('快速开始')}</h2><p>{tr('依次配置 AI 供应商、身份策略、平台账号和群聊。')}</p></div>
         <div className="banner-code"><span>ENVIRONMENT</span><strong>EDGE / SERVERLESS</strong><span>CONFIG ORDER</span><strong>AI → ACCOUNT → GROUP</strong></div>
       </section>
       <div className="metric-grid">
@@ -1176,7 +1206,7 @@ function OverviewPage({ accounts, groups, providers, policies, onNavigate }: {
           </div>
         </Card>
       </div>
-      <div className="overview-bottom"><span><CheckCircleOutlined /> SERVICE DATA</span><strong>{tr('配置来源为管理 REST API，不提供演示数据回退。')}</strong><span>LOG RETENTION / 30 DAYS</span></div>
+      <div className="overview-bottom"><span><CheckCircleOutlined /> SERVICE DATA</span><span>LOG RETENTION / 30 DAYS</span></div>
     </div>
   );
 }
@@ -3006,6 +3036,78 @@ function DrawerTitle({ label, title }: { label: string; title: string }) {
   return <div className="drawer-title"><span>{label}</span><strong>{title}</strong></div>;
 }
 
+function PublicStatusPage() {
+  const { tr, language, setLanguage } = useI18n();
+  const [data, setData] = useState<PublicStatus | null>(null);
+  const [state, setState] = useState<'loading' | 'ready' | 'disabled' | 'error'>('loading');
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    let active = true;
+    api.publicStatus()
+      .then((value) => { if (active) { setData(value); setState('ready'); } })
+      .catch((reason) => { if (active) setState(reason instanceof ApiError && reason.status === 404 ? 'disabled' : 'error'); });
+    const timer = window.setTimeout(() => setTick((value) => value + 1), 60_000);
+    return () => { active = false; window.clearTimeout(timer); };
+  }, [tick]);
+  const number = (value: number) => new Intl.NumberFormat(language === 'en' ? 'en-US' : 'zh-CN').format(value);
+  const time = (value: number) => new Intl.DateTimeFormat(language === 'en' ? 'en-US' : 'zh-CN', { hour: '2-digit', minute: '2-digit' }).format(value);
+  const statusLabel = { operational: tr('运行正常'), degraded: tr('部分异常'), down: tr('服务不可用') };
+  const peak = Math.max(1, ...(data?.activity.hours ?? []).map((item) => item.messagesIn + item.repliesOut));
+  return (
+    <main className="login-shell status-shell">
+      <header className="login-header"><a className="brand-link" href="#/"><BrandMark /></a><div className="login-header-actions">
+        <Segmented className="language-switch" size="small" value={language} onChange={(value) => setLanguage(value as Language)} options={[{ label: '中', value: 'zh' }, { label: 'EN', value: 'en' }]} aria-label={tr('选择语言')} />
+        <ThemeSwitch />
+      </div></header>
+      <div className="status-layout">
+        <div className="eyebrow"><span className="eyebrow-line" /> PUBLIC STATUS</div>
+        {state === 'loading' && <div className="status-panel"><Skeleton active paragraph={{ rows: 4 }} /></div>}
+        {state === 'disabled' && <div className="status-panel status-empty"><DashboardOutlined /><h1>{tr('监控面板未开放')}</h1><p>{tr('管理员可在管理台「接入模式」中开启。')}</p></div>}
+        {state === 'error' && <div className="status-panel status-empty"><ExclamationCircleOutlined /><h1>{tr('暂时无法读取运行状态')}</h1><Button icon={<ReloadOutlined />} onClick={() => { setState('loading'); setTick((value) => value + 1); }}>{tr('重试')}</Button></div>}
+        {state === 'ready' && data && <>
+          <section className={`status-hero status-${data.status}`}>
+            <span className="status-light" aria-hidden="true" />
+            <div><h1>{statusLabel[data.status]}</h1><p>{tr('更新于')} {time(data.checkedAt)} · {tr('每分钟自动刷新')}</p></div>
+          </section>
+          <section className="status-checks">
+            <div><span>{tr('数据存储')}</span><strong className={data.storage.ok ? 'is-ok' : 'is-bad'}>{data.storage.ok ? tr('正常') : tr('不可用')}</strong><small>{data.storage.latencyMs} ms</small></div>
+            <div><span>{tr('运行平台')}</span><strong>{data.platform.toUpperCase()}</strong><small>{data.apiMethod === 'websocket' ? 'WebSocket' : 'Webhook'}</small></div>
+            <div><span>{tr('运行账号')}</span><strong>{number(data.accounts.enabled)}</strong><small>{tr('共')} {number(data.accounts.total)}</small></div>
+            <div><span>{tr('启用会话')}</span><strong>{number(data.conversations.enabled)}</strong><small>{tr('共')} {number(data.conversations.total)}</small></div>
+            <div><span>{tr('AI供应商')}</span><strong>{number(data.providers.enabled)}</strong><small>{tr('共')} {number(data.providers.total)}</small></div>
+          </section>
+          <section className="status-panel">
+            <div className="status-panel-head"><strong>{tr('近 24 小时')}</strong>
+              {data.activity.logging && <span>{tr('收到')} {number(data.activity.messagesIn)} · {tr('回复')} {number(data.activity.repliesOut)} · {tr('错误')} {number(data.activity.errors)}</span>}
+            </div>
+            {data.activity.logging ? <>
+              <div className="status-bars" role="img" aria-label={tr('近 24 小时消息量')}>
+                {data.activity.hours.map((item) => {
+                  const total = item.messagesIn + item.repliesOut;
+                  return <Tooltip key={item.hour} title={`${time(item.hour)} · ${tr('收到')} ${item.messagesIn} · ${tr('回复')} ${item.repliesOut}${item.errors ? ` · ${tr('错误')} ${item.errors}` : ''}`}>
+                    <span className={item.errors ? 'has-error' : total ? 'has-traffic' : ''}><i style={{ height: `${Math.max(total ? 8 : 3, total / peak * 100)}%` }} /></span>
+                  </Tooltip>;
+                })}
+              </div>
+              <div className="status-bars-axis"><span>{tr('24 小时前')}</span><span>{data.activity.lastActivityAt ? `${tr('最近消息')} ${time(data.activity.lastActivityAt)}` : tr('暂无消息')}</span><span>{tr('现在')}</span></div>
+              {data.activity.truncated && <small className="status-note">{tr('消息量较大，只统计了最近 5000 条记录。')}</small>}
+            </> : <p className="status-note">{tr('服务端未开启对话日志，无法统计消息量。')}</p>}
+          </section>
+          {data.accounts.protocols.length > 0 && <section className="status-panel">
+            <div className="status-panel-head"><strong>{tr('接入平台')}</strong></div>
+            <div className="status-protocols">{data.accounts.protocols.map((item) => <div key={item.protocol}>
+              <span className={`status-dot ${item.enabled ? 'is-ok' : 'is-off'}`} />
+              <strong>{chatProtocolLabel(item.protocol, language, CHATBOT_PLUGIN_TYPE) || item.protocol}</strong>
+              <small>{item.enabled} / {item.total}</small>
+            </div>)}</div>
+          </section>}
+        </>}
+      </div>
+      <footer className="login-footer"><span>NONEBOTMAKER / STATUS</span><a href="#/">{tr('返回首页')}</a></footer>
+    </main>
+  );
+}
+
 function RoutedApp() {
   const [route, setRoute] = useState<Route>(currentRoute);
   const [authState, setAuthState] = useState<'checking' | 'authenticated' | 'error'>('checking');
@@ -3044,6 +3146,7 @@ function RoutedApp() {
   if (route.kind === 'home') return <LandingPage />;
   if (route.kind === 'login') return <LoginPage onSuccess={loginSuccess} />;
   if (route.kind === 'setup') return <SetupPage />;
+  if (route.kind === 'status') return <PublicStatusPage />;
   if (authState === 'checking') return <div className="auth-check"><Spin /><span>正在验证管理员会话…</span></div>;
   if (authState === 'error') return <main className="auth-error"><BrandMark /><Alert type="error" showIcon message="无法验证管理员会话" description={authError || '请重新登录后再试。'} action={<Button type="primary" href="#/login">前往登录</Button>} /><Button type="link" href="#/">返回首页</Button></main>;
   return <AdminConsole key={route.page} page={route.page} view={route.view} onLogout={logout} />;

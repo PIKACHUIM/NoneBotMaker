@@ -53,6 +53,18 @@ export interface CapabilitySourceItem {
   hubName?: string;
   updatedAt?: number;
 }
+export interface PublicStatusHour { hour: number; messagesIn: number; repliesOut: number; errors: number }
+export interface PublicStatus {
+  status: 'operational' | 'degraded' | 'down';
+  checkedAt: number;
+  platform: string;
+  apiMethod: 'webhook' | 'websocket';
+  storage: { ok: boolean; latencyMs: number };
+  accounts: { total: number; enabled: number; protocols: Array<{ protocol: string; total: number; enabled: number }> };
+  conversations: { total: number; enabled: number };
+  providers: { total: number; enabled: number };
+  activity: { logging: boolean; truncated: boolean; lastActivityAt: number | null; messagesIn: number; repliesOut: number; errors: number; hours: PublicStatusHour[] };
+}
 export interface ConversationMemoryItem { id: string; name: string; title: string; description: string; type: MemoryType; content: string; status: 'pending' | 'confirmed'; createdAt: number; updatedAt: number; expiresAt: number }
 export type ConversationMemoryInput = Pick<ConversationMemoryItem, 'name' | 'title' | 'type' | 'content' | 'status'> & Partial<Pick<ConversationMemoryItem, 'description'>>;
 
@@ -394,15 +406,23 @@ export const api = {
     throw new Error('日志接口返回格式无效，预期为数组或分页对象');
   },
   async getRuntimeSettings() {
-    const payload = await request<{ apiMethod?: 'webhook' | 'websocket'; source?: string; envMethod?: 'webhook' | 'websocket' }>('/api/settings/runtime');
+    const payload = await request<{ apiMethod?: 'webhook' | 'websocket'; source?: string; envMethod?: 'webhook' | 'websocket'; statusPage?: boolean }>('/api/settings/runtime');
     return {
       apiMethod: payload.apiMethod === 'websocket' ? 'websocket' as const : 'webhook' as const,
       source: payload.source === 'setting' ? 'setting' as const : 'env' as const,
       envMethod: payload.envMethod === 'websocket' ? 'websocket' as const : 'webhook' as const,
+      statusPage: payload.statusPage === true,
     };
   },
   async saveRuntimeSettings(apiMethod: 'webhook' | 'websocket') {
     await request('/api/settings/runtime', { method: 'PUT', ...jsonBody({ apiMethod }) });
     return apiMethod;
+  },
+  async saveStatusPage(statusPage: boolean) {
+    await request('/api/settings/runtime', { method: 'PUT', ...jsonBody({ statusPage }) });
+    return statusPage;
+  },
+  async publicStatus() {
+    return request<PublicStatus>('/api/public/status');
   },
 };

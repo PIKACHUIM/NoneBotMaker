@@ -18,6 +18,7 @@ import { registerChatbotRuntimeRoutes } from './chatbot-runtime';
 import { registerChatbotMemoryRoutes } from './chatbot-memories';
 import { registerCapabilitySourceRoutes } from './capability-sources';
 import { registerRuntimeSettingRoutes } from './runtime-settings';
+import { registerPublicStatusRoutes } from './public-status';
 import { isInternalSchedulePath, registerScheduleRoutes } from './schedules';
 
 const MANAGED_PATH = /(?:^|\/)(plugins|accounts|groups|providers|prices|skills|mcps|rules|tools|memories|policies|chatbot|logs|capability-sources|schedules|commands|extensions|settings)(?:\/|$)/;
@@ -112,6 +113,7 @@ export function createApiRouter() {
   registerChatbotMemoryRoutes(api);
   registerCapabilitySourceRoutes(api);
   registerRuntimeSettingRoutes(api);
+  registerPublicStatusRoutes(api);
   registerScheduleRoutes(api);
   registerManagementRoutes(api);
   return api;

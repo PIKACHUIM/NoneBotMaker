@@ -5,14 +5,19 @@ export type ApiMethod = 'webhook' | 'websocket';
 export interface RuntimeSettings {
   /** 在设置页选择的接入方式；未设置时回退到部署变量 API_METHOD。 */
   apiMethod?: ApiMethod;
+  /** 是否开放无需登录的公开监控面板；默认关闭。 */
+  statusPage?: boolean;
 }
 
 const CACHE_MS = 10_000;
 let cache: { at: number; value: RuntimeSettings } | undefined;
 
 function normalize(value: unknown): RuntimeSettings {
-  const raw = value as { apiMethod?: unknown } | null | undefined;
-  return raw?.apiMethod === 'webhook' || raw?.apiMethod === 'websocket' ? { apiMethod: raw.apiMethod } : {};
+  const raw = value as { apiMethod?: unknown; statusPage?: unknown } | null | undefined;
+  return {
+    ...(raw?.apiMethod === 'webhook' || raw?.apiMethod === 'websocket' ? { apiMethod: raw.apiMethod } : {}),
+    ...(raw?.statusPage === true ? { statusPage: true } : {}),
+  };
 }
 
 export function invalidateRuntimeSettings(): void {
