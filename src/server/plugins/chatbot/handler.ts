@@ -1342,8 +1342,10 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
             const showReasoning = configBoolean(config, 'agent_show_reasoning', false);
             const reasoningReply = (activity?.reasoning ?? '').trim();
             await publishActivity({ phase: 'replying' });
-            if (showReasoning && reasoningReply) await send(`思考过程：\n${reasoningReply.slice(0, 1200)}`);
-            await send(completion.content);
+            const finalReply = showReasoning && reasoningReply
+              ? `思考过程：\n${reasoningReply.slice(0, 1200)}\n\n${completion.content}`
+              : completion.content;
+            await send(finalReply);
           }
           await extractConversationMemory([...history, ...additions]);
           await publishActivity({ phase: 'completed', ...(lastOutboundText ? { reply: activityText(lastOutboundText, 2000) } : {}) });
