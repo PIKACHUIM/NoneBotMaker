@@ -229,7 +229,7 @@ export async function createMiniMaxV2Task(
           resolution: minimaxV2Resolution(request.resolution),
           ratio: '16:9',
         }),
-      }, fetchImpl, 60_000), 'Video provider');
+      }, fetchImpl, 20_000), 'Video provider');
       const statusError = remoteStatusError(created);
       if (statusError) throw new Error(statusError);
       const providerError = deepString(created, 'error', 'message');

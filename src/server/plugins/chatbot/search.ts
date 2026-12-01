@@ -1,8 +1,8 @@
 import { boundedText, safeFetch } from './network';
 
-export type WebSearchEngine = 'auto' | 'duckduckgo' | 'baidu' | 'bing' | 'brave' | 'tavily' | 'serper' | 'google' | 'google_news' | 'searxng';
+export type WebSearchEngine = 'auto' | 'duckduckgo' | 'baidu' | 'bing' | 'bing_news' | 'brave' | 'tavily' | 'serper' | 'google' | 'google_news' | 'searxng';
 
-export const SEARCH_ENGINES: WebSearchEngine[] = ['auto', 'duckduckgo', 'baidu', 'bing', 'brave', 'tavily', 'serper', 'google', 'google_news', 'searxng'];
+export const SEARCH_ENGINES: WebSearchEngine[] = ['auto', 'duckduckgo', 'baidu', 'bing', 'bing_news', 'brave', 'tavily', 'serper', 'google', 'google_news', 'searxng'];
 export const KEYED_SEARCH_ENGINES: WebSearchEngine[] = ['brave', 'tavily', 'serper', 'google', 'bing'];
 
 export interface WebSearchResult {
@@ -31,7 +31,8 @@ export function normalizeSearchEngine(value: unknown): WebSearchEngine {
 function clampLimit(value: unknown): number {
   const parsed = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(parsed)) return 5;
-  return Math.min(MAX_SEARCH_RESULTS, Math.max(1, Math.trunc(parsed)));
+  // 聊天场景下更多结果只会放大上下文和模型延迟，统一收敛到 6 条。
+  return Math.min(6, Math.max(1, Math.trunc(parsed)));
 }
 
 function decodeEntities(value: string): string {
@@ -216,6 +217,14 @@ async function googleNews(query: string, limit: number, fetchImpl: typeof fetch)
   return parseBingRss(await boundedText(response, 2 * 1024 * 1024), limit);
 }
 
+/** Bing News 的 RSS 出口稳定，且不像网页搜索那样混入门户首页；作为 Google News 的兜底。 */
+async function bingNews(query: string, limit: number, fetchImpl: typeof fetch): Promise<WebSearchResult[]> {
+  const market = /[\u3400-\u9fff]/.test(query) ? 'zh-CN' : 'en-US';
+  const endpoint = `https://www.bing.com/news/search?q=${encodeURIComponent(query)}&format=rss&mkt=${market}`;
+  const response = await safeFetch(endpoint, { headers: { ...BROWSER_HEADERS, accept: 'application/rss+xml,application/xml;q=0.9,*/*;q=0.8' } }, fetchImpl);
+  return parseBingRss(await boundedText(response, 1024 * 1024), limit);
+}
+
 /** News intent is common in chat; route it to a news index instead of ad-heavy web search. */
 export function isNewsQuery(query: string): boolean {
   return /新闻|要闻|快讯|头条|最新消息|最新进展|今天发生了什么|今日发生|news|headlines?|breaking/i.test(query);
@@ -330,7 +339,8 @@ function runEngine(
             : engine === 'serper' ? serper(query, limit, apiKey, baseUrl || undefined, fetchImpl)
               : engine === 'google' ? google(query, limit, apiKey, cx, fetchImpl)
                 : engine === 'google_news' ? googleNews(query, limit, fetchImpl)
-                  : searxng(query, limit, baseUrl || undefined, apiKey, fetchImpl);
+                  : engine === 'bing_news' ? bingNews(query, limit, fetchImpl)
+                    : searxng(query, limit, baseUrl || undefined, apiKey, fetchImpl);
 }
 
 /** 并发尝试所有引擎，先返回非空结果者胜出；总耗时受 AUTO_SEARCH_BUDGET_MS 限制。 */
@@ -399,7 +409,7 @@ export async function webSearch(
   if (selected === 'searxng' && !baseUrl) throw new Error('SearXNG requires a base URL in the WebSearch tool settings.');
 
   if (selected === 'auto') {
-    const order: WebSearchEngine[] = [...(isNewsQuery(text) ? ['google_news' as const] : []), 'duckduckgo', 'baidu', 'bing'];
+    const order: WebSearchEngine[] = [...(isNewsQuery(text) ? ['google_news' as const, 'bing_news' as const] : []), 'duckduckgo', 'baidu', 'bing'];
     const budgetMs = typeof options.budgetMs === 'number' && Number.isFinite(options.budgetMs) && options.budgetMs >= 100 && options.budgetMs <= 60_000
       ? Math.trunc(options.budgetMs) : AUTO_SEARCH_BUDGET_MS;
     return autoSearch(order, text, limit, apiKey, baseUrl, cx, fetchImpl, budgetMs);

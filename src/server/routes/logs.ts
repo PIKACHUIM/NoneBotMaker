@@ -110,6 +110,9 @@ export function registerLogRoutes(api: Hono<{ Bindings: RuntimeBindings }>): voi
 
     try {
       const repository = createConversationLogRepository(context.env);
+      // 一页应显示 pageSize 轮对话，而不是 pageSize 条原始事件：一轮包含接收/多轮模型/工具/发送记录。
+      // 先扫描最近的原始事件并在内存中按轮次合并，再按轮次分页；扫描上限避免大库全表读取。
+      const scanLimit = 1_000;
       const result = await repository.list({
         accountId: query.accountId,
         groupId: query.groupId,
@@ -119,12 +122,14 @@ export function registerLogRoutes(api: Hono<{ Bindings: RuntimeBindings }>): voi
         from: timestampParameter(query.from, 'from'),
         to: timestampParameter(query.to, 'to'),
         q,
-        limit: pageSize,
-        offset: (page - 1) * pageSize,
+        limit: scanLimit,
+        offset: 0,
       });
       context.header('X-Storage-Consistency', repository.consistency);
-      const items = mergeConversationTurns(result.items);
-      return context.json({ enabled: true, items, total: result.total, fields: logFields(items) });
+      const turns = mergeConversationTurns(result.items);
+      const start = (page - 1) * pageSize;
+      const items = turns.slice(start, start + pageSize);
+      return context.json({ enabled: true, items, total: turns.length, fields: logFields(items) });
     } catch (error) {
       if (error instanceof ApiError) throw error;
       throw new ApiError(503, 'storage_unavailable');

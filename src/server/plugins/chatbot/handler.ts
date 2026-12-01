@@ -46,6 +46,8 @@ const VIDEO_JOB_WAKE_REASON = '视频生成任务轮询';
 const VIDEO_JOB_WAKE_DELAY_SECONDS = 60;
 const VIDEO_JOB_MAX_ATTEMPTS = 40;
 const VIDEO_JOB_TTL_MS = 45 * 60_000;
+/** 部署探针：出现在 received 日志里，用于确认线上实际运行的代码版本。 */
+const HANDLER_REVISION = '2026-12-01-r2';
 export interface ChatbotHandlerDependencies {
   findGroup(accountId: string, externalId: string, conversationType?: ConversationType): Promise<GroupRecord | null>;
   findProvider(providerId: string): Promise<ProviderRecord | null>;
@@ -489,7 +491,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
     async function persistVideoJob(job: PendingVideoJob | null): Promise<void> {
       if (job) state.pendingVideoJob = job as unknown as JsonObject;
       else delete state.pendingVideoJob;
-      try { await dependencies.setState?.(key, state); }
+      try { await withTimeout(dependencies.setState?.(key, state) ?? Promise.resolve(), 5_000, 'Video state write'); }
       catch (error) {
         try { await log('out', '', 'video_state_error', { error: error instanceof Error ? error.message : 'Video state persistence failed.' }); }
         catch { /* Logging failures must not block the video delivery. */ }
@@ -676,7 +678,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
               ...(estimate.priceId ? { priceId: estimate.priceId } : {}), createdAt: now(), attempts: 0,
             };
             await persistVideoJob(job);
-            try { await dependencies.scheduleWake(account, message, VIDEO_JOB_WAKE_DELAY_SECONDS, VIDEO_JOB_WAKE_REASON); }
+            try { await withTimeout(dependencies.scheduleWake(account, message, VIDEO_JOB_WAKE_DELAY_SECONDS, VIDEO_JOB_WAKE_REASON), 10_000, 'Video wake scheduling'); }
             catch (error) {
               await log('out', '', 'video_wake_failed', { taskId: job.taskId, error: error instanceof Error ? error.message : 'Wake scheduling failed.' });
             }
@@ -725,7 +727,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
       state.voiceSendTimes = [...currentVoiceSendTimes(), now()];
       await dependencies.setState(key, state);
     }
-    for (const incoming of batch) await log('in', message.isWake ? '' : incoming.text, message.isWake ? 'wake' : permitted.includes(incoming) ? 'received' : 'denied', { userName: incoming.userName, ...(message.isWake ? { scheduled: true, wakeReason: message.wakeReason } : {}), attachments: incoming.attachments?.map(({ type, contentType, filename, size }) => ({ type, contentType, filename, size })) }, incoming);
+    for (const incoming of batch) await log('in', message.isWake ? '' : incoming.text, message.isWake ? 'wake' : permitted.includes(incoming) ? 'received' : 'denied', { userName: incoming.userName, revision: HANDLER_REVISION, ...(message.isWake ? { scheduled: true, wakeReason: message.wakeReason } : {}), attachments: incoming.attachments?.map(({ type, contentType, filename, size }) => ({ type, contentType, filename, size })) }, incoming);
     // A video wake is a system event: it must not depend on the original sender still passing the whitelist.
     if (message.isWake === true && message.wakeReason === VIDEO_JOB_WAKE_REASON) {
       await resumeVideoJob();
@@ -1491,7 +1493,11 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
             baseUrl: configString(webSearchConfig, 'baseUrl', ''),
             cx: configString(webSearchConfig, 'cx', ''),
           }, fetchImpl);
-          return JSON.stringify({ untrusted: true, source: 'web', ...response });
+          // 通用网页搜索经常返回门户首页或无关词条；只保留标题/摘要能对上曲名的结果。
+          const tokens = title.normalize('NFKC').split(/[\s\-—_:：()（）《》[\]【】]+/).map((token) => token.toLowerCase()).filter((token) => Array.from(token).length >= 2);
+          const relevant = response.results.filter((item) => tokens.some((token) => item.title.toLowerCase().includes(token) || item.snippet.toLowerCase().includes(token)));
+          if (!relevant.length) return JSON.stringify({ untrusted: true, source: 'none', results: [], note: '没有检索到可靠的歌词页，请改唱自创片段。' });
+          return JSON.stringify({ untrusted: true, source: 'web', engine: response.engine, query: response.query, results: relevant.slice(0, 5) });
         }));
       }
       if (dependencies.scheduleWake) tools.push(tool('chat_wake', '在当前会话安排持久化唤醒。', { seconds: { type: 'integer', minimum: 1, maximum: 86400 }, reason: { type: 'string', minLength: 1, maxLength: 1000 } }, ['seconds', 'reason'], async (args) => { await dependencies.scheduleWake!(account, message, Number(args.seconds), String(args.reason)); return 'wake scheduled'; }));

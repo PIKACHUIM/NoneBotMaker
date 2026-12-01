@@ -26,6 +26,7 @@ function reasoningText(message: { reasoning_content?: unknown; reasoning?: unkno
 }
 
 const MAX_STREAM_BYTES = 2 * 1024 * 1024;
+const MAX_OUTPUT_CHARS = 512_000;
 // 长上下文和工具定义会让模型首包明显变慢；队列已异步承接 QQ 回调，不再受 20 秒 webhook 限制。
 const DEFAULT_CHAT_TIMEOUT_MS = 60_000;
 
@@ -53,7 +54,7 @@ export async function completeOpenAICompatible(
   }, fetchImpl, timeoutMs);
   if (!response.ok || response.redirected) throw new Error(`Chat provider request failed (${response.status}).`);
   const result: ProviderResponse = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'text/event-stream'
-    ? await readCompletionStream(response) : parseResponse(await boundedText(response));
+    ? await readCompletionStream(response, timeoutMs) : parseResponse(await boundedText(response));
   const message = result.choices?.[0]?.message;
   if (!Array.isArray(result.choices) || !message || message.content != null && typeof message.content !== 'string') throw new Error('Chat provider response is invalid.');
   const content = typeof message.content === 'string' ? message.content : '';
@@ -97,13 +98,14 @@ function finishReason(value: unknown): string | undefined {
   return normalized.length > 0 && normalized.length <= 64 ? normalized : undefined;
 }
 
-async function readCompletionStream(response: Response): Promise<ProviderResponse> {
+async function readCompletionStream(response: Response, timeoutMs = DEFAULT_CHAT_TIMEOUT_MS): Promise<ProviderResponse> {
   if (Number(response.headers.get('content-length')) > MAX_STREAM_BYTES) {
     await response.body?.cancel();
     throw new Error('Response exceeds size limit.');
   }
   const reader = response.body?.getReader();
   if (!reader) throw new Error('Chat provider stream is incomplete.');
+  const deadline = Date.now() + timeoutMs;
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const calls = new Map<number, { id?: string; type?: 'function'; function: { name?: string; arguments: string } }>();
   let content = '';
@@ -209,6 +211,7 @@ async function readCompletionStream(response: Response): Promise<ProviderRespons
 
   try {
     while (!finished) {
+      if (Date.now() > deadline) throw new Error('Chat provider stream timed out.');
       const { done, value } = await reader.read();
       if (done) {
         buffer += decoder.decode();
@@ -220,6 +223,7 @@ async function readCompletionStream(response: Response): Promise<ProviderRespons
       if (totalBytes > MAX_STREAM_BYTES) throw new Error('Response exceeds size limit.');
       buffer += decoder.decode(value, { stream: true });
       consumeLines();
+      if (content.length > MAX_OUTPUT_CHARS) throw new Error('Chat provider response is too long.');
     }
     const toolCalls = [...calls.entries()].sort(([left], [right]) => left - right).map(([index, call], expectedIndex) => {
       if (index !== expectedIndex || !call.id || !call.type || !call.function.name) throw new Error('Chat provider tool call is incomplete or invalid.');
