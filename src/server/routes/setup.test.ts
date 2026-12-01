@@ -108,7 +108,7 @@ describe('online setup routes', () => {
       expect(policies.find((policy) => policy.type === 'memory')).toMatchObject({ config: { memory_enabled: true, maxEntries: 100, retentionDays: 7, memoryMode: 'manual' } });
       expect(policies.find((policy) => policy.type === 'cost')).toMatchObject({ config: { dailyCostLimit: 0, monthlyCostLimit: 0, totalCostLimit: 0 } });
       const prices = seeded.filter((row) => row.kind === 'prices').map((row) => JSON.parse(row.value) as Record<string, unknown>);
-      expect(MODEL_PRICE_PRESETS).toHaveLength(61); // 52 text/speech + four image models + five media records.
+      expect(MODEL_PRICE_PRESETS).toHaveLength(62); // 53 text/speech + four image models + five media records.
       expect(prices).toHaveLength(MODEL_PRICE_PRESETS.length);
       expect(prices.every((price) => typeof price.sourceUrl === 'string' && typeof price.updatedAt === 'string')).toBe(true);
       expect(prices.filter((price) => price.imageOutputCostPerMillion !== undefined).map((price) => price.model).sort()).toEqual([

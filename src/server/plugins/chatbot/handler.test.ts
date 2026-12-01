@@ -1146,10 +1146,10 @@ describe('createChatbotHandler', () => {
     const { deps } = dependencies({
       fetch: applicationFetch, sendMedia, setState: vi.fn(async () => undefined),
       findProvider: vi.fn(async (id) => id === speechProvider.id ? speechProvider : provider),
-      findPrice: vi.fn(async (model, unit) => ({ id: unit!, name: model, model, unit: unit!, currency: 'USD' as const, enabled: true, inputCostPerMillion: unit === 'characters' ? 10 : 1, outputCostPerMillion: 2, createdAt: '', updatedAt: '' })),
+      findPrice: vi.fn(async (model, unit) => ({ id: unit!, name: model, model, unit: unit!, currency: 'USD' as const, enabled: true, inputCostPerMillion: unit === 'characters' ? 0 : 1, outputCostPerMillion: 2, createdAt: '', updatedAt: '' })),
     });
     await createChatbotHandler(deps)({ ...account, pluginConfig: {
-      voice_model: 's2.1-pro', voice_provider_id: 'speech-provider', voice_protocol: 'fish', voice_id: '933563129e564b19a115bedd57b7406a',
+      voice_model: 's2.1-pro-free', voice_provider_id: 'speech-provider', voice_protocol: 'fish', voice_id: '933563129e564b19a115bedd57b7406a',
     } }, message({ text: '给我唱首歌' }));
     const call = applicationFetch.mock.calls.find(([url]) => String(url).endsWith('/tts'))!;
     expect(JSON.parse(String(call[1]?.body))).toMatchObject({ text: '[singing] 一闪一闪亮晶晶' });
