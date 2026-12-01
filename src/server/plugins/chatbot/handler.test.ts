@@ -654,6 +654,27 @@ describe('createChatbotHandler', () => {
     expect(writtenLogs.mock.calls.flatMap(([logs]) => logs).some((item) => item.status === 'video_completed')).toBe(true);
   });
 
+  it('stops polling MiniMax V2 when the provider reports the task is gone', async () => {
+    const videoProvider = { ...provider, id: 'video-provider', baseUrl: 'https://video.example/v1', models: ['MiniMax-H3'], defaultModel: 'MiniMax-H3' };
+    let state: JsonObject = { pendingVideoJob: {
+      providerId: 'video-provider', model: 'MiniMax-H3', taskId: 'gone', protocol: 'minimax-v2',
+      resolution: '768P', duration: 6, cost: 0.48, pricingSource: 'price', createdAt: 1_000, attempts: 0,
+    } };
+    const fetch = vi.fn(async (input: RequestInfo | URL) => String(input).includes('/v2/query/')
+      ? Response.json({ error: { message: 'task not found' } }, { status: 404 })
+      : Response.json({ choices: [{ message: { content: 'ok' } }] }));
+    const { deps, writtenLogs } = dependencies({ fetch, logRecord: 'true', sendMedia: vi.fn(async () => undefined),
+      findGroup: vi.fn(async () => ({ ...group, config: { media_video_enabled: true } })),
+      findProvider: vi.fn(async (id) => id === 'video-provider' ? videoProvider : provider),
+      getState: vi.fn(async () => structuredClone(state)),
+      setState: vi.fn(async (_key, next) => { state = structuredClone(next); }),
+    });
+    await createChatbotHandler(deps)(account, message({ id: 'wake-gone', eventId: 'wake:gone', isWake: true, wakeReason: '视频生成任务轮询', text: '视频生成任务轮询' }));
+    expect(state.pendingVideoJob).toBeUndefined();
+    expect(writtenLogs.mock.calls.flatMap(([logs]) => logs).some((item) => item.status === 'video_failed')).toBe(true);
+    expect(deps.recordGroupCost).not.toHaveBeenCalled();
+  });
+
   it('exposes the video tool even when the provider only advertises image input capability', async () => {
     const fetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => Response.json({ choices: [{ message: { content: 'normal reply' } }] }));
     const toolRecord = { id: 'builtin-chat-generate-video', name: 'Video', description: '', enabled: true,

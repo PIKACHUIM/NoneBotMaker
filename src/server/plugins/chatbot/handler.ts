@@ -529,7 +529,13 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
       let polled;
       try { polled = await pollMiniMaxV2Task(videoProvider, { taskId: job.taskId, model: job.model, protocol: 'minimax-v2' }, fetchImpl); }
       catch (error) {
-        await retryVideoJob(job, error instanceof Error ? error.message : '视频状态查询失败', wakeDriven);
+        const message = error instanceof Error ? error.message : '视频状态查询失败';
+        // 鉴权、模型路由或任务不存在都属于不可恢复错误，继续轮询只会拖延告知时间。
+        if (/Remote request failed \((?:400|401|403|404)\)|not supported by any configured account|task[^.]{0,40}not found/i.test(message)) {
+          await abandonVideoJob(job, message, wakeDriven);
+          return;
+        }
+        await retryVideoJob(job, message, wakeDriven);
         return;
       }
       if (!polled.done) {
