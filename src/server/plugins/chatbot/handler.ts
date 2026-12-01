@@ -262,6 +262,8 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
 
   async function process(account: QQAccountContext, message: QQGroupMessage): Promise<void> {
     if (!account.account.enabled || !account.pluginEnabled) return;
+    // 未注册会话会提前写日志；此时 secrets 尚未汇总，先给一个空数组避免 TDZ。
+    let secrets: string[] = [];
     const kind = message.conversationType ?? 'group';
     const group = await dependencies.findGroup(account.account.id, message.groupId, kind);
     const registered = Boolean(group && (group.conversationType ?? 'group') === kind);
@@ -346,7 +348,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
     // Tool-level search settings take precedence; do not reuse a legacy Brave key for a different engine.
     const webSearchConfig = searchToolConfig ? { ...config, ...searchToolConfig, apiKey: searchToolConfig.apiKey ?? '' } : config;
     const customTools = createCustomApiToolsFromRecords(configuredToolRecords.filter((record) => record.config.kind === 'https'), fetchImpl);
-    const secrets = [account.appSecret ?? '', account.botSecret ?? '', account.clientSecret ?? '',
+    secrets = [account.appSecret ?? '', account.botSecret ?? '', account.clientSecret ?? '',
       ...Object.values(account.credentials ?? {}).filter((value): value is string => typeof value === 'string'),
       ...(earlyProvider?.apiKey ? [earlyProvider.apiKey] : []),
       ...Object.entries(config).filter(([name]) => /secret|token|key|password/i.test(name)).map(([, value]) => typeof value === 'string' ? value : ''),
