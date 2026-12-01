@@ -10,7 +10,7 @@ import type { ConversationMemory, ConversationMemoryRepository, ConversationMemo
 import type { QQAccountContext, QQGroupMessage } from '../../protocols/qq/types';
 import { completeOpenAICompatible, estimateTokens, type ProviderChatResult } from './provider';
 import { boundedBytes, safeFetch, sanitize } from './network';
-import { createSpeech } from '../ai-media';
+import { createSpeech, speechProtocolFor } from '../ai-media';
 import { createKnowledgeTools, handleKnowledgeCommand, knowledgePrompt, type KnowledgeContext } from './knowledge';
 import { createMemeLibrary, createMemeTools, type MemeStore } from './meme-library';
 import { SlangWorkflow } from './slang';
@@ -154,12 +154,20 @@ export function conversationKey(accountId: string, type: ConversationType, exter
   return JSON.stringify([accountId, type, externalId]);
 }
 
-function speechAuthorized(messages: NormalizedMessage[], scheduled: boolean): boolean {
-  if (scheduled || messages.length !== 1) return false;
+function singingRequested(text: string): boolean {
+  if (/会唱|能唱|唱功|唱法|技巧|方法|教程|原理|歌单|推荐/i.test(text)) return false;
+  return /^(?:你|请|麻烦|帮我|给我|来|再)?\s*(?:唱|哼唱|演唱)/.test(text)
+    || /^(?:请|麻烦|帮我|给我|再)?来(?:一)?(?:首|段)(?:歌|曲|吧|呗)?/.test(text)
+    || /^(?:please\s+)?(?:sing|hum)\b/i.test(text);
+}
+
+function speechIntentFor(messages: NormalizedMessage[], scheduled: boolean): 'speech' | 'singing' | null {
+  if (scheduled || messages.length !== 1) return null;
   const text = messages[0].text.trim();
-  if (/(不要|不需要|别|禁止|不想|无需|价格|多少钱|是什么|怎么|如何|为什么|[?？]|\b(?:not|don't|never|price|cost|what|why|how)\b)/i.test(text)) return false;
-  if (/^\/voice(?:\s+(?:list|delete|save)\b|\s*$)/i.test(text)) return false;
-  return /^\/voice(?:\s|$)/i.test(text) || /^(?:请)?(?:用语音回复|语音回复|用声音回复|朗读|读出来)/.test(text) || /^(?:please\s+)?(?:read\s+(?:this|it)\s+aloud|reply\s+(?:with|in)\s+(?:voice|audio))\b/i.test(text);
+  if (/(不要|不需要|别|禁止|不想|无需|价格|多少钱|是什么|怎么|如何|为什么|[?？]|\b(?:not|don't|never|price|cost|what|why|how)\b)/i.test(text)) return null;
+  if (/^\/voice(?:\s+(?:list|delete|save)\b|\s*$)/i.test(text)) return null;
+  if (singingRequested(text)) return 'singing';
+  return /^\/voice(?:\s|$)/.test(text) || /^(?:请)?(?:用语音回复|语音回复|用声音回复|朗读|读出来)/.test(text) || /^(?:please\s+)?(?:read\s+(?:this|it)\s+aloud|reply\s+(?:with|in)\s+(?:voice|audio))\b/i.test(text) ? 'speech' : null;
 }
 
 function builtinCatalogId(id: string): string | undefined {
@@ -1176,7 +1184,9 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
           return JSON.stringify({ deleted: String(args.name) });
         }));
       }
-      const explicitSpeechRequest = speechAuthorized(permitted, message.isWake === true);
+      const speechIntent = speechIntentFor(permitted, message.isWake === true);
+      const explicitSpeechRequest = speechIntent !== null;
+      if (speechIntent === 'singing') instructions.push('用户已明确要求唱歌。请调用 chat_tts 发送语音，把歌词作为 text，不要只用文字拒绝。');
       if (voiceLibrary) {
         tools.push(tool('chat_list_voices', '列出当前账号的已保存 MP3/WAV 语音素材元数据，不读取其他账号的素材。', {}, [], async () => JSON.stringify(await voiceLibrary.list(account.account.id))));
         if (dependencies.sendMedia && dependencies.setState && explicitSpeechRequest) tools.push(tool('chat_send_voice', '仅在用户明确请求语音时，向当前会话发送账号语音库中的音频素材。', { name: { type: 'string', minLength: 1, maxLength: 96 } }, ['name'], async (args) => {
@@ -1239,10 +1249,17 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
         const speechPrice = await dependencies.findPrice?.(voiceModel, 'characters');
         const speechMultiplier = speechProvider.priceMultiplier ?? 1;
         if (speechPrice?.enabled && speechPrice.unit === 'characters' && Number.isFinite(speechPrice.inputCostPerMillion) && speechPrice.inputCostPerMillion >= 0 && Number.isFinite(speechMultiplier) && speechMultiplier >= 0) {
-          tools.push(tool('chat_tts', '用户已明确要求语音，仅合成并发送当前会话的语音回复。', { text: { type: 'string', minLength: 1, maxLength: Math.trunc(configNumber(config, 'voice_max_text_chars', 500, 1, 4096)) } }, ['text'], async (args) => {
+          const speechDescription = speechIntent === 'singing'
+            ? '用户已明确要求唱歌；请把歌词作为 text 合成并发送当前会话的语音。'
+            : '用户已明确要求语音，仅合成并发送当前会话的语音回复。';
+          tools.push(tool('chat_tts', speechDescription, { text: { type: 'string', minLength: 1, maxLength: Math.trunc(configNumber(config, 'voice_max_text_chars', 500, 1, 4096)) } }, ['text'], async (args) => {
             if (!explicitSpeechRequest || !(await dependencies.isWithinCostLimits(group, now()))) throw new Error('Speech request is not authorized or budget was reached.');
             assertVoiceSendCapacity();
-            const speech = await createSpeech(speechProvider, { model: voiceModel, input: String(args.text), voice: configString(config, 'voice_id', ''), speed: configNumber(config, 'voice_speed', 1, 0.25, 4), protocol: configString(config, 'voice_protocol', 'auto') as 'auto' | 'openai' | 'gemini' | 'minimax' | 'fish', maxBytes: Math.trunc(configNumber(config, 'voice_max_bytes', 5 * 1024 * 1024, 1024, 5 * 1024 * 1024)), maxTextChars: Math.trunc(configNumber(config, 'voice_max_text_chars', 500, 1, 4096)) }, fetchImpl);
+            const rawSpeechText = String(args.text);
+            const speechProtocol = speechProtocolFor(voiceModel, configString(config, 'voice_protocol', 'auto'), speechProvider.baseUrl);
+            const speechInput = speechIntent === 'singing' && speechProtocol === 'fish' && voiceModel.toLowerCase() !== 's1' && !/^\s*\[singing\]/i.test(rawSpeechText)
+              ? `[singing] ${rawSpeechText}` : rawSpeechText;
+            const speech = await createSpeech(speechProvider, { model: voiceModel, input: speechInput, voice: configString(config, 'voice_id', ''), speed: configNumber(config, 'voice_speed', 1, 0.25, 4), protocol: configString(config, 'voice_protocol', 'auto') as 'auto' | 'openai' | 'gemini' | 'minimax' | 'fish', maxBytes: Math.trunc(configNumber(config, 'voice_max_bytes', 5 * 1024 * 1024, 1024, 5 * 1024 * 1024)), maxTextChars: Math.trunc(configNumber(config, 'voice_max_text_chars', 500, 1, 4096)) }, fetchImpl);
             const amount = speech.inputCharacters * speechPrice.inputCostPerMillion * speechMultiplier / 1_000_000;
             await dependencies.recordGroupCost(group, amount, now());
             await log('out', '', 'speech_completed', { model: speech.model, requestedModel: voiceModel, providerId: speechProvider.id, protocol: configString(config, 'voice_protocol', 'auto'), priceId: speechPrice.id, usage: { unit: 'characters', inputCharacters: speech.inputCharacters }, cost: amount, media: { type: 'audio', contentType: speech.contentType, size: speech.bytes.byteLength } });
