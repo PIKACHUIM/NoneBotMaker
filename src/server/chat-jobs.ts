@@ -94,7 +94,8 @@ export async function claimDueChatJobs(db: D1DatabaseLike, at = Date.now(), limi
 }
 
 export async function completeChatJob(db: D1DatabaseLike, id: string, at = Date.now()): Promise<void> {
-  await db.prepare("UPDATE chat_jobs SET status = 'done', updated_at = ? WHERE id = ?").bind(at, id).run();
+  // 任务完成后不再需要消息正文；保留状态行用于 Queue 重投幂等。
+  await db.prepare("UPDATE chat_jobs SET status = 'done', payload = '{}', updated_at = ? WHERE id = ?").bind(at, id).run();
 }
 
 /** 失败后按次数退回 pending 或标记 failed；返回是否还应重试。 */
