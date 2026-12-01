@@ -472,6 +472,11 @@ export interface KVNamespaceLike {
   list?(options?: { prefix?: string; limit?: number; cursor?: string }): Promise<{ keys: Array<{ name: string }>; list_complete: boolean; cursor?: string }>;
 }
 
+export interface MessageQueueProducerLike {
+  send(body: unknown, options?: { delaySeconds?: number; contentType?: string }): Promise<void>;
+  sendBatch?(messages: Array<{ body: unknown; delaySeconds?: number; contentType?: string }>): Promise<void>;
+}
+
 export interface RuntimeBindings {
   SYS_PASSWD?: string;
   SYS_SECRET?: string;
@@ -486,5 +491,6 @@ export interface RuntimeBindings {
   ESA_KV?: KVNamespaceLike;
   EDGEONE_BLOB?: unknown;
   ASSETS?: { fetch(request: Request): Promise<Response> };
+  MESSAGE_QUEUE?: MessageQueueProducerLike;
   [key: string]: unknown;
 }

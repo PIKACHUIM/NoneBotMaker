@@ -56,7 +56,29 @@
       "new_sqlite_classes": ["ChatGatewayDurableObject"]
     }
   ],
-  // Scheduled cleanup is intentionally not deployed while the account Cron quota is unresolved.
+  // 消息通道：默认 DO，可在后台切换 Queue；Cron 只在 DO/Queue 都不可用时保底。
+  "queues": {
+    "producers": [
+      {
+        "binding": "MESSAGE_QUEUE",
+        "queue": "nonebots-chat"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "nonebots-chat",
+        "max_batch_size": 5,
+        "max_batch_timeout": 2,
+        "max_retries": 3,
+        "max_concurrency": 1,
+        "dead_letter_queue": "nonebots-chat-dlq"
+      }
+    ]
+  },
+  "triggers": {
+    // Cron 每分钟领取 D1 chat_jobs 中到期的消息与视频轮询任务。
+    "crons": ["* * * * *"]
+  },
   "kv_namespaces": [
     {
       "binding": "KV",

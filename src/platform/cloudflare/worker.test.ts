@@ -1,10 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { RuntimeBindings } from '../../shared/types';
 
-const cleanup = vi.hoisted(() => ({ purgeExpiredLogs: vi.fn(async () => 3), purgeExpiredMemories: vi.fn(async () => 2), runDueSchedules: vi.fn(async () => []) }));
+const cleanup = vi.hoisted(() => ({
+  purgeExpiredLogs: vi.fn(async () => 3),
+  purgeExpiredMemories: vi.fn(async () => 2),
+  runDueSchedules: vi.fn(async () => []),
+  runDueChatJobs: vi.fn(async () => ({ claimed: 0, completed: 0, failed: 0 })),
+  processChatQueueMessage: vi.fn(async () => 'done'),
+}));
 vi.mock('../../server/storage/log-retention', () => ({ purgeExpiredLogs: cleanup.purgeExpiredLogs }));
 vi.mock('../../server/storage/conversation-memory-repository', () => ({ createConversationMemoryRepository: () => ({ purgeExpired: cleanup.purgeExpiredMemories }) }));
 vi.mock('../../server/automation/schedules', () => ({ runDueSchedules: cleanup.runDueSchedules }));
+vi.mock('../../server/chat-jobs-runner', () => ({ runDueChatJobs: cleanup.runDueChatJobs, processChatQueueMessage: cleanup.processChatQueueMessage }));
 
 import worker from './worker';
 
@@ -53,6 +60,28 @@ describe('Cloudflare scheduled cleanup', () => {
       { ...bindings, PLATFORM: 'cloudflare' },
       scheduledTime,
     );
-    expect(waitUntil).toHaveBeenCalledTimes(3);
+    expect(cleanup.runDueChatJobs).toHaveBeenCalledWith(
+      { ...bindings, PLATFORM: 'cloudflare' },
+      scheduledTime,
+    );
+    expect(waitUntil).toHaveBeenCalledTimes(4);
+  });
+
+  it('runs the queue consumer and acknowledges successful messages', async () => {
+    const ack = vi.fn();
+    const retry = vi.fn();
+    const bindings = { DB: {} } as RuntimeBindings;
+
+    await worker.queue(
+      { queue: 'nonebots-chat', messages: [{ body: { kind: 'turn', jobId: 'turn:a:1' }, ack, retry }] },
+      bindings,
+    );
+
+    expect(cleanup.processChatQueueMessage).toHaveBeenCalledWith(
+      { ...bindings, PLATFORM: 'cloudflare' },
+      { kind: 'turn', jobId: 'turn:a:1' },
+    );
+    expect(ack).toHaveBeenCalledOnce();
+    expect(retry).not.toHaveBeenCalled();
   });
 });

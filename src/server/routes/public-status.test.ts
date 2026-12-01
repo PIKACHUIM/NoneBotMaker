@@ -65,7 +65,7 @@ describe('public status page', () => {
         method: 'PUT', headers: { Origin: 'http://localhost', Cookie: cookie, 'Content-Type': 'application/json' }, body: JSON.stringify({ statusPage: true }),
       }, bindings);
       expect(enabled.status).toBe(200);
-      expect(await enabled.json()).toEqual({ data: { apiMethod: 'webhook', statusPage: true } });
+      expect(await enabled.json()).toEqual({ data: { apiMethod: 'webhook', messageTransport: 'do', queueAvailable: false, statusPage: true } });
 
       const settings = await router.request('/settings/runtime', { headers: { Cookie: cookie } }, bindings);
       expect((await settings.json() as { data: { statusPage: boolean } }).data.statusPage).toBe(true);

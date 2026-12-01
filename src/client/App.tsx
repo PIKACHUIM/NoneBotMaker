@@ -146,7 +146,7 @@ const pageTitles: Record<AdminPage, { title: string; eyebrow: string; descriptio
   schedules: { title: '定时任务', eyebrow: 'RUNTIME / SCHEDULES', description: '按 Cron 表达式定时发送消息、触发提示词、命令或扩展插件。' },
   commands: { title: '命令管理', eyebrow: 'RUNTIME / COMMANDS', description: '查看内置命令，并添加提示词命令或插件命令。' },
   extensions: { title: '扩展插件', eyebrow: 'RUNTIME / EXTENSIONS', description: '通过 HTTP 或自定义 JavaScript 扩展群聊行为。' },
-  access: { title: '接入模式', eyebrow: 'RUNTIME / ACCESS', description: '选择 QQ 事件接收方式，并控制公开监控面板。' },
+  access: { title: '接入模式', eyebrow: 'RUNTIME / ACCESS', description: '选择 QQ 事件接收方式与消息处理通道，并控制公开监控面板。' },
 };
 
 const SKILL_HUB_OPTIONS = [
@@ -1082,6 +1082,10 @@ function AccessModePage({ onError }: { onError: (reason: unknown) => void }) {
   const [method, setMethod] = useState<'webhook' | 'websocket'>('webhook');
   const [envMethod, setEnvMethod] = useState<'webhook' | 'websocket'>('webhook');
   const [source, setSource] = useState<'setting' | 'env'>('env');
+  const [transport, setTransport] = useState<'do' | 'queue' | 'cron'>('do');
+  const [transportSource, setTransportSource] = useState<'setting' | 'default'>('default');
+  const [queueAvailable, setQueueAvailable] = useState(false);
+  const [transportSaving, setTransportSaving] = useState(false);
   const [statusPage, setStatusPage] = useState(false);
   const [statusSaving, setStatusSaving] = useState(false);
 
@@ -1093,6 +1097,9 @@ function AccessModePage({ onError }: { onError: (reason: unknown) => void }) {
         setMethod(value.apiMethod);
         setEnvMethod(value.envMethod);
         setSource(value.source);
+        setTransport(value.messageTransport);
+        setTransportSource(value.messageTransportSource);
+        setQueueAvailable(value.queueAvailable);
         setStatusPage(value.statusPage);
       })
       .catch(onError)
@@ -1111,6 +1118,19 @@ function AccessModePage({ onError }: { onError: (reason: unknown) => void }) {
       onError(reason);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const saveTransport = async (next: 'do' | 'queue' | 'cron') => {
+    if (next === transport) return;
+    setTransportSaving(true);
+    try {
+      setTransport(await api.saveMessageTransport(next));
+      setTransportSource('setting');
+    } catch (reason) {
+      onError(reason);
+    } finally {
+      setTransportSaving(false);
     }
   };
 
@@ -1145,6 +1165,41 @@ function AccessModePage({ onError }: { onError: (reason: unknown) => void }) {
           />
           <Typography.Text type="secondary">
             {source === 'setting' ? tr('当前使用设置页保存的值，已覆盖部署变量。') : `${tr('当前使用部署变量 API_METHOD：')}${envMethod}`}
+          </Typography.Text>
+        </Space>
+      )}
+    </Card>
+    <Card className="data-card" title={tr('消息处理通道')}>
+      {loading ? <Skeleton active paragraph={{ rows: 2 }} /> : (
+        <Space direction="vertical" size={16} style={{ width: '100%' }}>
+          <Segmented
+            value={transport}
+            disabled={transportSaving}
+            onChange={(value) => void saveTransport(value as 'do' | 'queue' | 'cron')}
+            options={[
+              { label: tr('Durable Object（默认）'), value: 'do' },
+              { label: tr('Cloudflare Queues'), value: 'queue' },
+              { label: tr('D1 + Cron（保底）'), value: 'cron' },
+            ]}
+          />
+          <Alert
+            type={transport === 'queue' && !queueAvailable ? 'warning' : 'info'}
+            showIcon
+            message={transport === 'queue' && !queueAvailable
+              ? tr('Queues 绑定未部署，选择 Queue 后会自动回退到 D1 + Cron。')
+              : tr('只影响 QQ 的 Webhook 消息；普通回复、唱歌、新闻和视频任务共用同一通道。')}
+            description={transport === 'do'
+              ? tr('默认使用 Durable Object，消息即时处理；DO 被消费上限阻断时自动降级到 Queues，再不行才落到 D1 + Cron。')
+              : transport === 'queue'
+                ? tr('队列消费者有 15 分钟执行时间，长任务不占 QQ 回调；视频轮询使用延迟队列消息。')
+                : tr('Webhook 只写 D1 任务表并立即 ACK，Cron 每分钟处理一次；最稳定但回复最多延迟约 1 分钟。')}
+          />
+          <Typography.Text type="secondary">
+            {transportSource === 'setting'
+              ? tr('当前使用设置页保存的通道。')
+              : tr('当前使用默认通道：Durable Object。')}
+            {' '}
+            {queueAvailable ? tr('Queue 绑定已就绪。') : tr('Queue 绑定未就绪。')}
           </Typography.Text>
         </Space>
       )}

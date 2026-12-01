@@ -406,17 +406,32 @@ export const api = {
     throw new Error('日志接口返回格式无效，预期为数组或分页对象');
   },
   async getRuntimeSettings() {
-    const payload = await request<{ apiMethod?: 'webhook' | 'websocket'; source?: string; envMethod?: 'webhook' | 'websocket'; statusPage?: boolean }>('/api/settings/runtime');
+    const payload = await request<{
+      apiMethod?: 'webhook' | 'websocket';
+      source?: string;
+      envMethod?: 'webhook' | 'websocket';
+      messageTransport?: 'do' | 'queue' | 'cron';
+      messageTransportSource?: string;
+      queueAvailable?: boolean;
+      statusPage?: boolean;
+    }>('/api/settings/runtime');
     return {
       apiMethod: payload.apiMethod === 'websocket' ? 'websocket' as const : 'webhook' as const,
       source: payload.source === 'setting' ? 'setting' as const : 'env' as const,
       envMethod: payload.envMethod === 'websocket' ? 'websocket' as const : 'webhook' as const,
+      messageTransport: payload.messageTransport === 'queue' || payload.messageTransport === 'cron' ? payload.messageTransport : 'do' as const,
+      messageTransportSource: payload.messageTransportSource === 'setting' ? 'setting' as const : 'default' as const,
+      queueAvailable: payload.queueAvailable === true,
       statusPage: payload.statusPage === true,
     };
   },
   async saveRuntimeSettings(apiMethod: 'webhook' | 'websocket') {
     await request('/api/settings/runtime', { method: 'PUT', ...jsonBody({ apiMethod }) });
     return apiMethod;
+  },
+  async saveMessageTransport(messageTransport: 'do' | 'queue' | 'cron') {
+    await request('/api/settings/runtime', { method: 'PUT', ...jsonBody({ messageTransport }) });
+    return messageTransport;
   },
   async saveStatusPage(statusPage: boolean) {
     await request('/api/settings/runtime', { method: 'PUT', ...jsonBody({ statusPage }) });

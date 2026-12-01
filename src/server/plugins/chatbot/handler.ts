@@ -26,7 +26,7 @@ import { webSearch } from './search';
 import { searchLyrics } from './lyrics';
 import { createUtilityTools } from './utility-tools';
 
-export interface ReplyOptions { seq: number; conversationType: ConversationType; replyToken?: string }
+export interface ReplyOptions { seq: number; conversationType: ConversationType; replyToken?: string; proactive?: boolean }
 export interface OutboundMedia { type: 'image' | 'audio' | 'video' | 'file'; bytes: Uint8Array; contentType: string; filename: string }
 interface PendingVideoJob {
   providerId: string;
@@ -47,7 +47,7 @@ const VIDEO_JOB_WAKE_DELAY_SECONDS = 60;
 const VIDEO_JOB_MAX_ATTEMPTS = 40;
 const VIDEO_JOB_TTL_MS = 45 * 60_000;
 /** 部署探针：出现在 received 日志里，用于确认线上实际运行的代码版本。 */
-const HANDLER_REVISION = '2026-12-01-r2';
+const HANDLER_REVISION = '2026-12-02-r3';
 export interface ChatbotHandlerDependencies {
   findGroup(accountId: string, externalId: string, conversationType?: ConversationType): Promise<GroupRecord | null>;
   findProvider(providerId: string): Promise<ProviderRecord | null>;
@@ -483,7 +483,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
       if (!(await (dependencies.reserveOutbound ?? reserveOutbound)(key, parts.length, now(), Math.trunc(configNumber(config, 'bridge_max_messages_per_minute', 6, 1, 60))))) throw new Error('Outbound message rate limit reached.');
       for (const part of parts) {
         seq += 1;
-        await dependencies.sendReply(account, message.groupId, targetMessageId, part, { seq, conversationType: kind, ...(message.replyToken ? { replyToken: message.replyToken } : {}) });
+        await dependencies.sendReply(account, message.groupId, targetMessageId, part, { seq, conversationType: kind, ...(message.replyToken ? { replyToken: message.replyToken } : {}), ...(message.isWake ? { proactive: true } : {}) });
         sentCount += 1;
         try { await log('out', part, 'sent', { seq, ...(replyToMessageId ? { replyToMessageId } : {}) }); } catch { postSendLogFailed = true; }
       }

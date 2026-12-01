@@ -1,7 +1,40 @@
-import { describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { D1DatabaseLike, D1StatementLike, RuntimeBindings } from '../../../shared/types';
 import type { QQAccountContext, QQGroupMessage } from './types';
 import { signWebhookChallenge } from './signature';
 import { createQQWebhookRouter } from './webhook';
+import { invalidateRuntimeSettings } from '../../runtime-settings';
+
+const sqliteModule = await import('node:sqlite').catch(() => null);
+const DatabaseSyncConstructor = sqliteModule?.DatabaseSync;
+
+function d1Adapter(database: DatabaseSync): D1DatabaseLike {
+  return {
+    prepare(query: string): D1StatementLike {
+      const statement = database.prepare(query);
+      let values: SQLInputValue[] = [];
+      return {
+        bind(...bound: unknown[]) { values = bound as SQLInputValue[]; return this; },
+        async first<T>() { return (statement.get(...values) as T | undefined) ?? null; },
+        async all<T>() { return { results: statement.all(...values) as T[] }; },
+        async run() { return { meta: { changes: Number(statement.run(...values).changes) } }; },
+      };
+    },
+  };
+}
+
+function transportDb(transport: 'do' | 'queue' | 'cron') {
+  const database = new DatabaseSyncConstructor!(':memory:');
+  database.exec('CREATE TABLE records (kind TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (kind, id))');
+  database.exec(readFileSync('migrations/0008_chat_jobs.sql', 'utf8'));
+  database.prepare("INSERT INTO records (kind, id, value, updated_at) VALUES ('settings', 'runtime', ?, '')")
+    .run(JSON.stringify({ messageTransport: transport }));
+  return { database, db: d1Adapter(database) };
+}
+
+beforeEach(() => { invalidateRuntimeSettings(); });
 
 const account: QQAccountContext = {
   appId: '11111111',
@@ -147,4 +180,61 @@ describe('QQ webhook', () => {
     expect(await response.json()).toEqual({ op: 12 });
     expect(handleMessage).toHaveBeenCalledOnce();
   });
+
+  it('enqueues to Cloudflare Queues when the transport setting is queue', async () => {
+    const { database, db } = transportDb('queue');
+    const send = vi.fn(async () => undefined);
+    const handleMessage = vi.fn(async () => undefined);
+    const bindings = { PLATFORM: 'cloudflare', DB: db, MESSAGE_QUEUE: { send } } as unknown as RuntimeBindings;
+    const response = await dispatchSigned(createQQWebhookRouter({ resolveAccount: async () => ({ ...account, appSecret: 'canonical-secret' }), handleMessage }), bindings);
+    expect(response.status).toBe(200);
+    expect(send).toHaveBeenCalledWith({ kind: 'turn', jobId: 'turn:account-1:e' }, { delaySeconds: 0 });
+    expect(handleMessage).not.toHaveBeenCalled();
+    expect(database.prepare('SELECT status, kind FROM chat_jobs WHERE id = ?').get('turn:account-1:e')).toEqual({ status: 'pending', kind: 'turn' });
+  });
+
+  it('keeps the D1 job for Cron when the queue producer fails', async () => {
+    const { database, db } = transportDb('queue');
+    const send = vi.fn(async () => { throw new Error('queue unavailable'); });
+    const bindings = { PLATFORM: 'cloudflare', DB: db, MESSAGE_QUEUE: { send } } as unknown as RuntimeBindings;
+    const response = await dispatchSigned(createQQWebhookRouter({ resolveAccount: async () => ({ ...account, appSecret: 'canonical-secret' }), handleMessage: vi.fn() }), bindings);
+    expect(response.status).toBe(200);
+    expect(database.prepare('SELECT status FROM chat_jobs WHERE id = ?').get('turn:account-1:e')).toEqual({ status: 'pending' });
+    expect(JSON.parse(String((database.prepare("SELECT value FROM records WHERE kind = 'qq-webhook'").get() as { value: string }).value))).toMatchObject({ transport: 'cron' });
+  });
+
+  it('stores a D1 job without a queue binding when the transport is cron', async () => {
+    const { database, db } = transportDb('cron');
+    const bindings = { PLATFORM: 'cloudflare', DB: db } as unknown as RuntimeBindings;
+    const response = await dispatchSigned(createQQWebhookRouter({ resolveAccount: async () => ({ ...account, appSecret: 'canonical-secret' }), handleMessage: vi.fn() }), bindings);
+    expect(response.status).toBe(200);
+    expect(database.prepare('SELECT status FROM chat_jobs WHERE id = ?').get('turn:account-1:e')).toEqual({ status: 'pending' });
+  });
+
+  it('falls back from a capped Durable Object to D1 plus Queue', async () => {
+    const { database, db } = transportDb('do');
+    const send = vi.fn(async () => undefined);
+    const fetch = vi.fn(async () => new Response("Exceeded the account's spending cap for Durable Objects.", { status: 500 }));
+    const bindings = {
+      PLATFORM: 'cloudflare', DB: db, MESSAGE_QUEUE: { send },
+      QQ_GATEWAY_SESSIONS: { idFromName: (name: string) => name, get: () => ({ fetch }) },
+    } as unknown as RuntimeBindings;
+    const response = await dispatchSigned(createQQWebhookRouter({ resolveAccount: async () => ({ ...account, appSecret: 'canonical-secret' }), handleMessage: vi.fn() }), bindings);
+    expect(response.status).toBe(200);
+    expect(send).toHaveBeenCalledWith({ kind: 'turn', jobId: 'turn:account-1:e' }, { delaySeconds: 0 });
+    expect(database.prepare('SELECT status FROM chat_jobs WHERE id = ?').get('turn:account-1:e')).toEqual({ status: 'pending' });
+  });
+
+  async function dispatchSigned(router: ReturnType<typeof createQQWebhookRouter>, bindings: RuntimeBindings): Promise<Response> {
+    const body = JSON.stringify({ op: 0, t: 'C2C_MESSAGE_CREATE', id: 'e', d: { id: 'm', author: { user_openid: 'user' }, content: 'hello' } });
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    return router.request('/webhook/qq', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json', 'X-Bot-Appid': account.appId,
+        'X-Signature-Timestamp': timestamp, 'X-Signature-Ed25519': await signWebhookChallenge('canonical-secret', timestamp, body),
+      },
+      body,
+    }, bindings);
+  }
 });

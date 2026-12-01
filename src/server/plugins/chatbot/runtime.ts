@@ -25,6 +25,7 @@ import type { EdgeOneBlobStoreLike } from '../../storage/edgeone-blob-repository
 import { createRepository, type StoredRecord } from '../../storage/repository';
 import { decryptSecrets } from '../../storage/secrets';
 import { createChatbotHandler, type ChatbotHandlerDependencies } from './handler';
+import { sendProactiveChatText } from '../../protocols/sender';
 import { applyGroupPolicies, loadPolicyLayers } from './policies';
 import { completeRecentTurns } from './tools';
 import { createKVMemeStore } from './meme-storage';
@@ -252,10 +253,21 @@ function createBlobChatbotStores(blob: EdgeOneBlobStoreLike): Pick<StoredChatbot
   return createKeyValueStores(get, put, 'provider-defined');
 }
 
+/** 唤醒消息可能已超过被动回复窗口：先尝试被动回复，失败后改用主动消息。 */
+function wakeAwareSendReply(sendReply: ChatbotHandlerDependencies['sendReply']): ChatbotHandlerDependencies['sendReply'] {
+  return async (account, targetId, messageId, content, options) => {
+    try {
+      await sendReply(account, targetId, messageId, content, options);
+    } catch (error) {
+      if (!options?.proactive || account.protocol !== 'qq') throw error;
+      await sendProactiveChatText(account, targetId, options.conversationType, content, options.seq);
+    }
+  };
+}
+
 export function createPersistentChatbotStores(
   bindings: RuntimeBindings,
-): Pick<StoredChatbotDependencies, 'conversationStore' | 'costStore'> {
-  if (bindings.DB) return createD1ChatbotStores(bindings.DB);
+): Pick<StoredChatbotDependencies, 'conversationStore' | 'costStore'> {  if (bindings.DB) return createD1ChatbotStores(bindings.DB);
 
   if (bindings.PLATFORM === 'edgeone') {
     const blob = bindings.EDGEONE_BLOB as EdgeOneBlobStoreLike | undefined;
@@ -368,7 +380,7 @@ export function createStoredChatbotHandler(
     recordGroupCost: (group, amount, at) => services.costStore.add(group, amount, at),
     ...(conversationLogs ? { conversationLogs } : {}),
     logRecord: bindings.LOG_RECORD,
-    sendReply: services.sendReply,
+    sendReply: wakeAwareSendReply(services.sendReply),
     sendMedia: services.sendMedia,
     fetch: services.fetch,
     random: services.random,

@@ -1,10 +1,14 @@
 import type { RuntimeBindings } from '../shared/types';
 
 export type ApiMethod = 'webhook' | 'websocket';
+/** QQ Webhook 消息的处理通道：DO 队列 / Cloudflare Queues / D1+Cron 保底。 */
+export type MessageTransport = 'do' | 'queue' | 'cron';
 
 export interface RuntimeSettings {
   /** 在设置页选择的接入方式；未设置时回退到部署变量 API_METHOD。 */
   apiMethod?: ApiMethod;
+  /** 消息处理通道；默认 Durable Object，可切换 Queue，Cron 为最后保底。 */
+  messageTransport?: MessageTransport;
   /** 是否开放无需登录的公开监控面板；默认关闭。 */
   statusPage?: boolean;
 }
@@ -13,9 +17,10 @@ const CACHE_MS = 10_000;
 let cache: { at: number; value: RuntimeSettings } | undefined;
 
 function normalize(value: unknown): RuntimeSettings {
-  const raw = value as { apiMethod?: unknown; statusPage?: unknown } | null | undefined;
+  const raw = value as { apiMethod?: unknown; messageTransport?: unknown; statusPage?: unknown } | null | undefined;
   return {
     ...(raw?.apiMethod === 'webhook' || raw?.apiMethod === 'websocket' ? { apiMethod: raw.apiMethod } : {}),
+    ...(raw?.messageTransport === 'do' || raw?.messageTransport === 'queue' || raw?.messageTransport === 'cron' ? { messageTransport: raw.messageTransport } : {}),
     ...(raw?.statusPage === true ? { statusPage: true } : {}),
   };
 }
@@ -56,4 +61,10 @@ export async function resolveApiMethod(bindings: RuntimeBindings): Promise<ApiMe
   const settings = await readRuntimeSettings(bindings);
   if (settings.apiMethod) return settings.apiMethod;
   return bindings.API_METHOD === 'websocket' ? 'websocket' : 'webhook';
+}
+
+/** 消息通道默认使用 Durable Object；设置页可切换 Queue，Cron 仅作为自动降级兜底。 */
+export async function resolveMessageTransport(bindings: RuntimeBindings): Promise<MessageTransport> {
+  const settings = await readRuntimeSettings(bindings);
+  return settings.messageTransport ?? 'do';
 }

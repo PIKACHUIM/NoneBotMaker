@@ -103,7 +103,7 @@ export async function sendChatMedia(
 ): Promise<void> {
   switch (account.protocol) {
     case 'qq':
-      return sendQQMedia(account, targetId, messageId, media, options);
+      return sendQQMedia(account, targetId, messageId, media, options, fetch, options.proactive === true);
     case 'feishu':
       return sendFeishuMedia(account, targetId, messageId, media, options);
     case 'dingtalk':

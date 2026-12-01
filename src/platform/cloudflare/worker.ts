@@ -3,8 +3,10 @@ import type { RuntimeBindings } from '../../shared/types';
 import { purgeExpiredLogs } from '../../server/storage/log-retention';
 import { createConversationMemoryRepository } from '../../server/storage/conversation-memory-repository';
 import { runDueSchedules } from '../../server/automation/schedules';
+import { runDueChatJobs } from '../../server/chat-jobs-runner';
 import { ensureQQGatewaySessions } from './qq-do';
 import { ensureChatGatewaySessions } from './chat-gateway-do';
+import { consumeChatQueue, type MessageBatchLike } from './chat-queue';
 export { QQGatewayDurableObject } from './qq-do';
 export { ChatGatewayDurableObject } from './chat-gateway-do';
 export { AutomationDurableObject } from './automation-do';
@@ -81,7 +83,14 @@ export default {
       context.waitUntil(runDueSchedules(bindings, controller.scheduledTime).catch((error) => {
         console.error('Scheduled task run failed.', error instanceof Error ? error.message : error);
       }));
+      // Queue 未消费或 Queue 绑定缺失时，Cron 每分钟领取 D1 任务作为最后保底。
+      context.waitUntil(runDueChatJobs(bindings, controller.scheduledTime).catch((error) => {
+        console.error('Chat job sweep failed.', error instanceof Error ? error.message : error);
+      }));
     }
+  },
+  async queue(batch: MessageBatchLike, env: RuntimeBindings): Promise<void> {
+    await consumeChatQueue(batch, { ...env, PLATFORM: 'cloudflare' });
   },
 };
 

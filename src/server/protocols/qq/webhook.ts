@@ -3,15 +3,73 @@ import type { RuntimeBindings } from '../../../shared/types';
 import { QQ_GATEWAY_OBJECT_NAME, type QQAccountContext, type QQGroupMessage } from './types';
 import { normalizeQQGroupMessage } from './message';
 import { signWebhookChallenge, verifyWebhookSignature } from './signature';
-import { resolveApiMethod } from '../../runtime-settings';
+import { resolveApiMethod, resolveMessageTransport } from '../../runtime-settings';
+import { createChatJob, getChatJob } from '../../chat-jobs';
 
 const MAX_WEBHOOK_BODY_BYTES = 1_048_576;
+const MAX_JOB_PAYLOAD_CHARS = 400_000;
 const ACK = { op: 12 } as const;
 
 export interface QQWebhookDependencies {
   resolveAccount(appId: string, bindings: RuntimeBindings): Promise<QQAccountContext | null>;
   handleMessage(account: QQAccountContext, message: QQGroupMessage, bindings: RuntimeBindings): Promise<void>;
   now?: () => number;
+}
+
+interface DurableEnqueueResult { queued: boolean; capHit: boolean; error: string }
+type FallbackResult = { ok: true; mode: 'queue' | 'cron'; duplicate?: boolean; error?: string } | { ok: false; error: string };
+
+async function enqueueDurableObject(account: QQAccountContext, message: QQGroupMessage, bindings: RuntimeBindings): Promise<DurableEnqueueResult> {
+  const namespace = bindings.QQ_GATEWAY_SESSIONS as {
+    idFromName(name: string): unknown;
+    get(id: unknown): { fetch(request: Request): Promise<Response> };
+  } | undefined;
+  if (!namespace) return { queued: false, capHit: false, error: 'queue_binding_missing' };
+  try {
+    const response = await namespace.get(namespace.idFromName(QQ_GATEWAY_OBJECT_NAME)).fetch(new Request('https://qq-gateway.internal/enqueue', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ accountId: account.account.id, message }),
+      signal: AbortSignal.timeout(5_000),
+    }));
+    if (response.ok) return { queued: true, capHit: false, error: '' };
+    const body = await response.text().catch(() => '');
+    return { queued: false, capHit: /spending cap/i.test(body), error: `http_${response.status}${body ? `:${body.slice(0, 160)}` : ''}` };
+  } catch (error) {
+    const messageText = error instanceof Error ? error.message : 'queue_unreachable';
+    return { queued: false, capHit: /spending cap/i.test(messageText), error: messageText };
+  }
+}
+
+/**
+ * 消息先落 D1 chat_jobs，再投 Queue。
+ * 这样 Queue 绑定缺失或投递失败时 Cron 仍能捡起任务，QQ 也不会因重投产生重复回复。
+ */
+async function enqueueD1Fallback(account: QQAccountContext, message: QQGroupMessage, bindings: RuntimeBindings): Promise<FallbackResult> {
+  const db = bindings.DB;
+  if (!db) return { ok: false, error: 'd1_unavailable' };
+  const jobId = `turn:${account.account.id}:${message.eventId ?? message.id}`;
+  const payload = JSON.stringify({ message });
+  if (payload.length > MAX_JOB_PAYLOAD_CHARS) return { ok: false, error: 'payload_too_large' };
+  const at = Date.now();
+  try {
+    const created = await createChatJob(db, {
+      id: jobId, kind: 'turn', accountId: account.account.id, groupId: message.groupId, dueAt: at, payload,
+    }, at);
+    if (!created) {
+      const existing = await getChatJob(db, jobId);
+      if (existing?.status === 'done' || existing?.status === 'cancelled') return { ok: true, mode: 'cron', duplicate: true };
+    }
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : 'job_store_unavailable' };
+  }
+  const queue = bindings.MESSAGE_QUEUE;
+  if (!queue?.send) return { ok: true, mode: 'cron' };
+  try {
+    await queue.send({ kind: 'turn', jobId }, { delaySeconds: 0 });
+    return { ok: true, mode: 'queue' };
+  } catch (error) {
+    return { ok: true, mode: 'cron', error: error instanceof Error ? error.message : 'queue_send_failed' };
+  }
 }
 
 export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
@@ -151,53 +209,46 @@ export function createQQWebhookRouter(dependencies: QQWebhookDependencies) {
     const message = normalizeQQGroupMessage(payload, account, now());
     if (message) {
       if (bindings.PLATFORM === 'cloudflare') {
-        const namespace = bindings.QQ_GATEWAY_SESSIONS as {
-          idFromName(name: string): unknown;
-          get(id: unknown): { fetch(request: Request): Promise<Response> };
-        } | undefined;
-        let queued = false;
+        const transport = await resolveMessageTransport(bindings);
+        let queueError = '';
         let capHit = false;
-        let queueError = namespace ? '' : 'queue_binding_missing';
-        if (namespace) {
-          try {
-            const response = await namespace.get(namespace.idFromName(QQ_GATEWAY_OBJECT_NAME)).fetch(new Request('https://qq-gateway.internal/enqueue', {
-              method: 'POST', headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ accountId: account.account.id, message }),
-              signal: AbortSignal.timeout(5_000),
-            }));
-            queued = response.ok;
-            if (!queued) {
-              const body = await response.text().catch(() => '');
-              queueError = `http_${response.status}`;
-              // 消费上限打满是账号级状态，重试不会恢复；其余失败仍然让 QQ 重投。
-              capHit = /spending cap/i.test(body);
-            }
-          } catch (error) {
-            queueError = error instanceof Error ? error.message : 'queue_unreachable';
-            capHit = /spending cap/i.test(queueError);
+        if (transport === 'do') {
+          const durable = await enqueueDurableObject(account, message, bindings);
+          if (durable.queued) {
+            await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, account: account.account.id, group: message.groupId, user: message.userId, t: payload.t ?? '', op: payload.op, queued: true, transport: 'do' });
+            return context.json(ACK);
           }
+          queueError = durable.error;
+          capHit = durable.capHit;
         }
-        const payloadDetail = payload.d as { group_openid?: unknown; author?: { member_openid?: unknown } } | undefined;
-        const groupId = typeof payloadDetail?.group_openid === 'string' ? payloadDetail.group_openid : '';
-        const userId = typeof payloadDetail?.author?.member_openid === 'string' ? payloadDetail.author.member_openid : '';
-        if (!queued && capHit) {
-          // DO 被消费上限挡住时不能静默丢消息：先 ACK，再在 Worker 内用 D1 存储处理。
+        // DO 无额度、绑定缺失或临时失败时，先落 D1 再尝试 Queue；Cron 会在两者都不可用时兜底。
+        const fallback = await enqueueD1Fallback(account, message, bindings);
+        if (fallback.ok) {
+          await recordWebhookEvent(bindings, {
+            event: 'message', appId: account.appId, account: account.account.id, group: message.groupId, user: message.userId,
+            t: payload.t ?? '', op: payload.op, queued: fallback.mode === 'queue', transport: fallback.mode,
+            duplicate: fallback.duplicate === true, error: queueError || fallback.error || undefined,
+          });
+          return context.json(ACK);
+        }
+        if (transport === 'do' && !bindings.DB && capHit) {
+          // 没有 D1 时保留原有兜底：先 ACK，再在 Worker 内处理。长任务仍可能被 30 秒后台时限截断。
           const processing = processInline(account, message, bindings);
-          await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, account: account.account.id, group: groupId, user: userId, t: payload.t ?? '', op: payload.op, queued: false, fallback: 'inline', error: queueError });
+          await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, account: account.account.id, group: message.groupId, user: message.userId, t: payload.t ?? '', op: payload.op, queued: false, fallback: 'inline', error: queueError || fallback.error });
           const outcome = processing.then(
-            () => recordWebhookEvent(bindings, { event: 'processed', appId: account.appId, account: account.account.id, group: groupId }),
-            (error: unknown) => recordWebhookEvent(bindings, { event: 'failed', appId: account.appId, account: account.account.id, group: groupId, error: error instanceof Error ? error.message : String(error) }),
+            () => recordWebhookEvent(bindings, { event: 'processed', appId: account.appId, account: account.account.id, group: message.groupId }),
+            (error: unknown) => recordWebhookEvent(bindings, { event: 'failed', appId: account.appId, account: account.account.id, group: message.groupId, error: error instanceof Error ? error.message : String(error) }),
           );
           // 先 ACK，再用 waitUntil 抢占 30 秒后台时间；直接 await 会在 QQ 断开连接时被取消。
           try { context.executionCtx.waitUntil(outcome); }
           catch { await outcome; }
           return context.json(ACK);
         }
-        if (!queued) {
-          await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, account: account.account.id, group: groupId, user: userId, t: payload.t ?? '', queued: false, error: queueError });
-          return context.json({ error: 'queue_unavailable' }, 503);
-        }
-        await recordWebhookEvent(bindings, { event: 'message', appId: account.appId, account: account.account.id, group: groupId, user: userId, t: payload.t ?? '', queued: true });
+        await recordWebhookEvent(bindings, {
+          event: 'message', appId: account.appId, account: account.account.id, group: message.groupId, user: message.userId,
+          t: payload.t ?? '', op: payload.op, queued: false, transport, error: queueError || fallback.error || 'fallback_unavailable',
+        });
+        return context.json({ error: 'queue_unavailable' }, 503);
       } else {
         await processInline(account, message, bindings);
       }
