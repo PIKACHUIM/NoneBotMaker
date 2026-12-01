@@ -502,36 +502,36 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
     }
     /**
      * MiniMax V2 is asynchronous: the tool only creates the provider task, then wakes poll it.
-     * Returns true when the turn was consumed by a video wake and must not start a model round.
+     * The caller decides whether a video wake consumes the turn.
      */
-    async function resumeVideoJob(): Promise<boolean> {
+    async function resumeVideoJob(): Promise<void> {
       const wakeDriven = message.isWake === true && message.wakeReason === VIDEO_JOB_WAKE_REASON;
-      if (state.pendingVideoJob === undefined) return wakeDriven;
+      if (state.pendingVideoJob === undefined) return;
       const job = validPendingVideoJob(state.pendingVideoJob, now());
       if (!job) {
         try { await log('out', '', 'video_job_discarded', { error: 'The pending video task expired or was invalid.' }); }
         catch { /* best effort */ }
         await persistVideoJob(null);
-        return wakeDriven;
+        return;
       }
       const videoProvider = await dependencies.findProvider(job.providerId);
       if (!videoProvider?.enabled || !videoProvider.apiKey) {
         await abandonVideoJob(job, '视频模型接口不可用', wakeDriven);
-        return wakeDriven;
+        return;
       }
       let polled;
       try { polled = await pollMiniMaxV2Task(videoProvider, { taskId: job.taskId, model: job.model, protocol: 'minimax-v2' }, fetchImpl); }
       catch (error) {
         await retryVideoJob(job, error instanceof Error ? error.message : '视频状态查询失败', wakeDriven);
-        return wakeDriven;
+        return;
       }
       if (!polled.done) {
         await retryVideoJob(job, '提供方仍在生成', wakeDriven);
-        return wakeDriven;
+        return;
       }
       if (polled.error || !polled.bytes) {
         await abandonVideoJob(job, polled.error ?? '视频接口没有返回文件', wakeDriven);
-        return wakeDriven;
+        return;
       }
       const bytes = polled.bytes;
       await dependencies.recordGroupCost(group!, job.cost, now());
@@ -555,7 +555,6 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
         try { await log('out', '', 'video_send_failed', { model: job.model, error: error instanceof Error ? error.message : 'Video send failed.' }); }
         catch { /* best effort */ }
       }
-      return wakeDriven;
     }
     async function imageGenerationTool(record: LibraryRecord, billingGroup: GroupRecord = group!): Promise<AgentTool | null> {
       if (!dependencies.sendMedia || !record.enabled || record.config.kind !== 'builtin' || record.config.name !== 'chat_generate_image') return null;
@@ -698,9 +697,14 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
       await dependencies.setState(key, state);
     }
     for (const incoming of batch) await log('in', message.isWake ? '' : incoming.text, message.isWake ? 'wake' : permitted.includes(incoming) ? 'received' : 'denied', { userName: incoming.userName, ...(message.isWake ? { scheduled: true, wakeReason: message.wakeReason } : {}), attachments: incoming.attachments?.map(({ type, contentType, filename, size }) => ({ type, contentType, filename, size })) }, incoming);
+    // A video wake is a system event: it must not depend on the original sender still passing the whitelist.
+    if (message.isWake === true && message.wakeReason === VIDEO_JOB_WAKE_REASON) {
+      await resumeVideoJob();
+      return;
+    }
     if (!permitted.length) return;
-    // Video wakes only exist to poll the provider; user turns poll opportunistically and continue.
-    if (await resumeVideoJob()) return;
+    // User turns poll an in-flight video task opportunistically, then continue normally.
+    await resumeVideoJob();
     const helpCommand = message.isWake ? undefined : permitted.find((incoming) => /^\/help\b/i.test(incoming.text.trim()));
     if (helpCommand) {
       await send(helpText(isOwner(helpCommand)));

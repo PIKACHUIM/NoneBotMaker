@@ -601,12 +601,16 @@ describe('createChatbotHandler', () => {
     const sendMedia = vi.fn(async (_bot: QQAccountContext, _target: string, _messageId: string, _media: OutboundMedia, _options: ReplyOptions) => undefined);
     let state: JsonObject = {};
     let chatRounds = 0;
+    let polls = 0;
     const fetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url === 'https://video.example/v2/video_generation') return Response.json({ task_id: 'v2-async' });
-      if (url === 'https://video.example/v2/query/video_generation/v2-async') return Response.json({
-        task: { status: 'succeeded', content: { url: 'https://cdn.example.com/async.mp4' } },
-      });
+      if (url === 'https://video.example/v2/query/video_generation/v2-async') {
+        polls += 1;
+        return polls === 1 ? Response.json({ task: { status: 'processing' } }) : Response.json({
+          task: { status: 'succeeded', content: { url: 'https://cdn.example.com/async.mp4' } },
+        });
+      }
       if (url === 'https://cdn.example.com/async.mp4') return new Response(videoBytes, { headers: { 'content-type': 'video/mp4' } });
       chatRounds += 1;
       return Response.json({ choices: [{ message: chatRounds === 1
@@ -635,7 +639,13 @@ describe('createChatbotHandler', () => {
     expect(state.pendingVideoJob).toMatchObject({ taskId: 'v2-async', attempts: 0, cost: 0.4 });
     expect(writtenLogs.mock.calls.flatMap(([logs]) => logs).some((item) => item.status === 'video_queued')).toBe(true);
 
-    await handler(account, message({ id: 'wake-1', eventId: 'wake:video', isWake: true, wakeReason: '视频生成任务轮询', text: '视频生成任务轮询' }));
+    // The wake is a system event: it still polls even though the original sender is no longer whitelisted.
+    await handler(account, message({ id: 'wake-1', eventId: 'wake:video', userId: 'stranger', isWake: true, wakeReason: '视频生成任务轮询', text: '视频生成任务轮询' }));
+    expect(sendMedia).not.toHaveBeenCalled();
+    expect(scheduleWake).toHaveBeenCalledTimes(2);
+    expect(state.pendingVideoJob).toMatchObject({ taskId: 'v2-async', attempts: 1 });
+
+    await handler(account, message({ id: 'wake-2', eventId: 'wake:video-2', isWake: true, wakeReason: '视频生成任务轮询', text: '视频生成任务轮询' }));
     expect(sendMedia).toHaveBeenCalledOnce();
     expect(sendMedia.mock.calls[0][3]).toMatchObject({ type: 'video', contentType: 'video/mp4', bytes: videoBytes });
     expect(deps.recordGroupCost).toHaveBeenCalledWith(expect.any(Object), 0.4, 1_000);
