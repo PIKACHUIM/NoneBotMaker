@@ -232,6 +232,8 @@ export async function createMiniMaxV2Task(
       }, fetchImpl, 60_000), 'Video provider');
       const statusError = remoteStatusError(created);
       if (statusError) throw new Error(statusError);
+      const providerError = deepString(created, 'error', 'message');
+      if (providerError) throw new Error(providerError);
       const taskId = deepString(created, 'task_id') ?? deepString(created, 'task', 'id') ?? deepString(created, 'id');
       if (!taskId || !/^[\w.:-]{1,256}$/.test(taskId)) throw new Error('Video provider did not return a task id.');
       return { taskId, model, protocol: 'minimax-v2' };
