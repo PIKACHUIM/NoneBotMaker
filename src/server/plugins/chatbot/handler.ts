@@ -487,7 +487,8 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
       catch { /* A rate-limited notice is not worth failing the turn. */ }
     }
     async function retryVideoJob(job: PendingVideoJob, note: string, wakeDriven: boolean): Promise<void> {
-      job.attempts += 1;
+      // Only scheduled wakes age the job; opportunistic polls during user turns are not retries.
+      if (wakeDriven) job.attempts += 1;
       if (job.attempts >= VIDEO_JOB_MAX_ATTEMPTS) {
         await abandonVideoJob(job, `视频生成超时（${note}）`, wakeDriven);
         return;
