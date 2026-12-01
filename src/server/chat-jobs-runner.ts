@@ -15,6 +15,7 @@ import {
   pruneChatJobs,
   reclaimStaleChatJobs,
   releaseChatJob,
+  MAX_CHAT_JOB_ATTEMPTS,
   type ChatJob,
 } from './chat-jobs';
 
@@ -101,6 +102,15 @@ function buildHandler(bindings: RuntimeBindings, scheduler: WakeScheduler) {
   });
 }
 
+/** QQ 明确拒绝（msg_id 过期、无主动消息权限等）时重试只会重复扣费，直接标记失败。 */
+function chatJobErrorRetryable(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/QQ group reply failed \((?:400|401|403|404)\)/i.test(message)) return false;
+  if (/QQ message reply failed \((?:400|401|403|404)\)/i.test(message)) return false;
+  if (/Chat job (?:account|message|payload)/i.test(message)) return false;
+  return true;
+}
+
 /** 执行一条已领取的任务；调用方负责 complete/fail 与队列 ack。 */
 async function executeClaimedJob(bindings: RuntimeBindings, job: ChatJob, options: ChatJobExecutionOptions): Promise<void> {
   const at = options.at ?? Date.now();
@@ -145,7 +155,7 @@ export async function processChatQueueMessage(bindings: RuntimeBindings, body: u
     await completeChatJob(db, job.id, at);
     return 'done';
   } catch (error) {
-    const retry = await failChatJob(db, job.id, at);
+    const retry = await failChatJob(db, job.id, at, MAX_CHAT_JOB_ATTEMPTS, chatJobErrorRetryable(error));
     if (retry) throw error;
     return 'done';
   }
@@ -169,7 +179,7 @@ export async function runDueChatJobs(bindings: RuntimeBindings, at = Date.now())
       await completeChatJob(db, job.id, Date.now());
       completed += 1;
     } catch (error) {
-      await failChatJob(db, job.id, Date.now());
+      await failChatJob(db, job.id, Date.now(), MAX_CHAT_JOB_ATTEMPTS, chatJobErrorRetryable(error));
       failed += 1;
       console.error('Chat job execution failed.', error instanceof Error ? error.message : error);
     }

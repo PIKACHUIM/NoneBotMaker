@@ -76,6 +76,15 @@ describe.skipIf(!DatabaseSyncConstructor)('chat job store', () => {
     expect((await claimDueChatJobs(db, 600_000)).map((job) => job.id)).toEqual(['later']);
   });
 
+  it('marks non-retryable failures as failed immediately', async () => {
+    const { db } = setup();
+    await createChatJob(db, { id: 'terminal', kind: 'turn', accountId: 'a', groupId: 'g', dueAt: 0, payload: '{}' }, 0);
+    expect(await claimChatJob(db, 'terminal', 1000)).toMatchObject({ attempts: 1 });
+    expect(await failChatJob(db, 'terminal', 1000, 5, false)).toBe(false);
+    expect(await claimChatJob(db, 'terminal', 1000)).toBeNull();
+    expect((await claimDueChatJobs(db, 10_000_000)).map((job) => job.id)).toEqual([]);
+  });
+
   it('releases early wake deliveries and reclaims stale running jobs', async () => {
     const { db, database } = setup();
     await createChatJob(db, { id: 'wake', kind: 'wake', accountId: 'a', groupId: 'g', dueAt: 60_000, payload: JSON.stringify({ message: {}, reason: 'poll' }) }, 0);

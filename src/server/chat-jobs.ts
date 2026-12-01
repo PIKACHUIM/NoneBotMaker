@@ -98,7 +98,17 @@ export async function completeChatJob(db: D1DatabaseLike, id: string, at = Date.
 }
 
 /** 失败后按次数退回 pending 或标记 failed；返回是否还应重试。 */
-export async function failChatJob(db: D1DatabaseLike, id: string, at = Date.now(), maxAttempts = MAX_CHAT_JOB_ATTEMPTS): Promise<boolean> {
+export async function failChatJob(
+  db: D1DatabaseLike,
+  id: string,
+  at = Date.now(),
+  maxAttempts = MAX_CHAT_JOB_ATTEMPTS,
+  retryable = true,
+): Promise<boolean> {
+  if (!retryable) {
+    await db.prepare("UPDATE chat_jobs SET status = 'failed', updated_at = ? WHERE id = ? AND status = 'running'").bind(at, id).run();
+    return false;
+  }
   const row = await db.prepare(
     "UPDATE chat_jobs SET status = CASE WHEN attempts >= ? THEN 'failed' ELSE 'pending' END, due_at = CASE WHEN attempts >= ? THEN due_at ELSE ? END, updated_at = ? WHERE id = ? AND status = 'running' RETURNING status",
   ).bind(maxAttempts, maxAttempts, at + 5_000, at, id).first<{ status: string }>();
