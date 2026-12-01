@@ -200,6 +200,11 @@ async function downloadMiniMaxV2Content(provider: ProviderRecord, taskId: string
   return bytes;
 }
 
+/** 中转按分组路由模型：配置的 id 未开通时，同一供应商的兄弟 id 往往仍然可用。 */
+function modelRoutingFailure(message: string): boolean {
+  return /not supported by any configured account|no available (?:channel|account)|model[^,;]{0,80}(?:not found|not supported|unsupported)/i.test(message);
+}
+
 /** Creates a MiniMax V2 task and returns immediately so the caller can poll later. */
 export async function createMiniMaxV2Task(
   provider: ProviderRecord,
@@ -210,22 +215,33 @@ export async function createMiniMaxV2Task(
   if (!provider.models.includes(request.model)) throw new Error('Video model is not configured for this provider.');
   const minimum = /H3-(?:Max|Max-Turbo)/i.test(request.model) ? 5 : 4;
   const seconds = Math.min(15, Math.max(minimum, request.duration));
-  const created = await requestJson(await safeFetch(minimaxV2Endpoint(provider.baseUrl, 'video_generation'), {
-    method: 'POST',
-    headers: { authorization: `Bearer ${provider.apiKey}`, 'content-type': 'application/json', accept: 'application/json' },
-    body: JSON.stringify({
-      model: request.model,
-      content: [{ type: 'text', text: request.prompt }],
-      duration: seconds,
-      resolution: minimaxV2Resolution(request.resolution),
-      ratio: '16:9',
-    }),
-  }, fetchImpl, 60_000), 'Video provider');
-  const statusError = remoteStatusError(created);
-  if (statusError) throw new Error(statusError);
-  const taskId = deepString(created, 'task_id') ?? deepString(created, 'task', 'id') ?? deepString(created, 'id');
-  if (!taskId || !/^[\w.:-]{1,256}$/.test(taskId)) throw new Error('Video provider did not return a task id.');
-  return { taskId, model: request.model, protocol: 'minimax-v2' };
+  const candidates = [request.model, ...provider.models.filter((model) => model !== request.model && /h3|hailuo|minimax|video/i.test(model))].slice(0, 4);
+  const failures: string[] = [];
+  for (const model of candidates) {
+    try {
+      const created = await requestJson(await safeFetch(minimaxV2Endpoint(provider.baseUrl, 'video_generation'), {
+        method: 'POST',
+        headers: { authorization: `Bearer ${provider.apiKey}`, 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({
+          model,
+          content: [{ type: 'text', text: request.prompt }],
+          duration: seconds,
+          resolution: minimaxV2Resolution(request.resolution),
+          ratio: '16:9',
+        }),
+      }, fetchImpl, 60_000), 'Video provider');
+      const statusError = remoteStatusError(created);
+      if (statusError) throw new Error(statusError);
+      const taskId = deepString(created, 'task_id') ?? deepString(created, 'task', 'id') ?? deepString(created, 'id');
+      if (!taskId || !/^[\w.:-]{1,256}$/.test(taskId)) throw new Error('Video provider did not return a task id.');
+      return { taskId, model, protocol: 'minimax-v2' };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (!modelRoutingFailure(message)) throw error;
+      failures.push(`${model}: ${message}`);
+    }
+  }
+  throw new Error(failures.length ? failures.join(' | ') : 'Video provider did not accept any configured model.');
 }
 
 /** Polls one MiniMax V2 task; download happens only once the provider reports success. */

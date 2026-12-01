@@ -138,8 +138,11 @@ export async function safeFetch(value: string, init: RequestInit = {}, fetchImpl
   if (!Number.isSafeInteger(maxRedirects) || maxRedirects < 0 || maxRedirects > 5) throw new Error('Invalid redirect limit.');
   const url = publicHttpsUrl(value);
   await verifyPublicDns(url, fetchImpl);
+  const timeout = AbortSignal.timeout(timeoutMs);
+  // 调用方可以为整批操作设置更早的截止时间；两者取先到者。
+  const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
   // Workers边缘不支持redirect:'error'，只支持follow/manual；3xx手动判定为失败。
-  const response = await fetchImpl(url.toString(), { ...init, redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
+  const response = await fetchImpl(url.toString(), { ...init, redirect: 'manual', signal });
   if (maxRedirects > 0 && response.status >= 300 && response.status < 400) {
     const location = response.headers.get('location');
     await response.body?.cancel();

@@ -294,6 +294,89 @@ export interface WebSearchOptions {
   braveApiKey?: unknown;
   baseUrl?: unknown;
   cx?: unknown;
+  /** 自动模式的总预算；仅用于测试和特殊部署，默认 9 秒。 */
+  budgetMs?: unknown;
+}
+
+/** 消息处理有整体时限：搜索必须在预算内返回，否则整轮会被运行时静默终止。 */
+const AUTO_SEARCH_BUDGET_MS = 9_000;
+const ENGINE_TIMEOUT_MS = 8_000;
+
+/**
+ * 把整批搜索的截止信号注入到引擎的 fetch 调用里；safeFetch 会与自身超时取先到者。
+ * 这样自动模式并发尝试时，落败引擎的请求会被尽快取消，不占用消息处理预算。
+ */
+function deadlineFetch(fetchImpl: typeof fetch, signal: AbortSignal): typeof fetch {
+  return ((input: RequestInfo | URL, init: RequestInit = {}) => fetchImpl(input, {
+    ...init,
+    signal: init.signal ? AbortSignal.any([init.signal, signal]) : signal,
+  })) as typeof fetch;
+}
+
+function runEngine(
+  engine: WebSearchEngine,
+  query: string,
+  limit: number,
+  apiKey: string,
+  baseUrl: string,
+  cx: string,
+  fetchImpl: typeof fetch,
+): Promise<WebSearchResult[]> {
+  return engine === 'duckduckgo' ? duckDuckGo(query, limit, fetchImpl)
+    : engine === 'baidu' ? baidu(query, limit, fetchImpl)
+      : engine === 'bing' ? apiKey ? bingApi(query, limit, apiKey, fetchImpl) : bing(query, limit, fetchImpl)
+        : engine === 'brave' ? brave(query, limit, apiKey, fetchImpl)
+          : engine === 'tavily' ? tavily(query, limit, apiKey, baseUrl || undefined, fetchImpl)
+            : engine === 'serper' ? serper(query, limit, apiKey, baseUrl || undefined, fetchImpl)
+              : engine === 'google' ? google(query, limit, apiKey, cx, fetchImpl)
+                : engine === 'google_news' ? googleNews(query, limit, fetchImpl)
+                  : searxng(query, limit, baseUrl || undefined, apiKey, fetchImpl);
+}
+
+/** 并发尝试所有引擎，先返回非空结果者胜出；总耗时受 AUTO_SEARCH_BUDGET_MS 限制。 */
+async function autoSearch(
+  order: WebSearchEngine[],
+  query: string,
+  limit: number,
+  apiKey: string,
+  baseUrl: string,
+  cx: string,
+  fetchImpl: typeof fetch,
+  budgetMs = AUTO_SEARCH_BUDGET_MS,
+): Promise<WebSearchResponse> {
+  const controller = new AbortController();
+  const failures: string[] = [];
+  let remaining = order.length;
+  const response = await new Promise<WebSearchResponse | null>((resolve) => {
+    let settled = false;
+    const finish = (value: WebSearchResponse | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      controller.abort();
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      failures.push('auto: timed out');
+      finish(null);
+    }, budgetMs);
+    for (const engine of order) {
+      runEngine(engine, query, limit, apiKey, baseUrl, cx, deadlineFetch(fetchImpl, controller.signal))
+        .then((results) => {
+          if (results.length) finish({ engine, query, results });
+          else failures.push(`${engine}: no results`);
+        })
+        .catch((error) => {
+          failures.push(`${engine}: ${error instanceof Error ? error.message : 'request failed'}`);
+        })
+        .finally(() => {
+          remaining -= 1;
+          if (remaining === 0) finish(null);
+        });
+    }
+  });
+  if (response) return response;
+  throw new Error(`Web search failed (${failures.join('; ')}).`);
 }
 
 export async function webSearch(
@@ -315,27 +398,23 @@ export async function webSearch(
   if (selected === 'google' && !cx) throw new Error('Google Search requires a Search Engine ID (cx) in the WebSearch tool settings.');
   if (selected === 'searxng' && !baseUrl) throw new Error('SearXNG requires a base URL in the WebSearch tool settings.');
 
-  const order: WebSearchEngine[] = selected === 'auto'
-    ? [...(isNewsQuery(text) ? ['google_news' as const] : []), 'duckduckgo', 'baidu', 'bing']
-    : [selected];
-  const failures: string[] = [];
-  for (const engine of order) {
-    try {
-      const results = engine === 'duckduckgo' ? await duckDuckGo(text, limit, fetchImpl)
-        : engine === 'baidu' ? await baidu(text, limit, fetchImpl)
-          : engine === 'bing' ? apiKey ? await bingApi(text, limit, apiKey, fetchImpl) : await bing(text, limit, fetchImpl)
-            : engine === 'brave' ? await brave(text, limit, apiKey, fetchImpl)
-              : engine === 'tavily' ? await tavily(text, limit, apiKey, baseUrl || undefined, fetchImpl)
-                : engine === 'serper' ? await serper(text, limit, apiKey, baseUrl || undefined, fetchImpl)
-                  : engine === 'google' ? await google(text, limit, apiKey, cx, fetchImpl)
-                    : engine === 'google_news' ? await googleNews(text, limit, fetchImpl)
-                      : await searxng(text, limit, baseUrl || undefined, apiKey, fetchImpl);
-      if (results.length) return { engine, query: text, results };
-      failures.push(`${engine}: no results`);
-    } catch (error) {
-      failures.push(`${engine}: ${error instanceof Error ? error.message : 'request failed'}`);
-      if (selected !== 'auto') throw error;
-    }
+  if (selected === 'auto') {
+    const order: WebSearchEngine[] = [...(isNewsQuery(text) ? ['google_news' as const] : []), 'duckduckgo', 'baidu', 'bing'];
+    const budgetMs = typeof options.budgetMs === 'number' && Number.isFinite(options.budgetMs) && options.budgetMs >= 100 && options.budgetMs <= 60_000
+      ? Math.trunc(options.budgetMs) : AUTO_SEARCH_BUDGET_MS;
+    return autoSearch(order, text, limit, apiKey, baseUrl, cx, fetchImpl, budgetMs);
   }
-  throw new Error(`Web search failed (${failures.join('; ')}).`);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ENGINE_TIMEOUT_MS + 2_000);
+  try {
+    const results = await runEngine(selected, text, limit, apiKey, baseUrl, cx, deadlineFetch(fetchImpl, controller.signal));
+    if (!results.length) throw new Error(`${selected} search returned no results.`);
+    return { engine: selected, query: text, results };
+  } catch (error) {
+    if (error instanceof Error && /abort/i.test(error.message)) throw new Error(`${selected} search timed out.`);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
 }

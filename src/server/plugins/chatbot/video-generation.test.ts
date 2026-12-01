@@ -97,6 +97,27 @@ describe('video generation', () => {
     await expect(pollMiniMaxV2Task(asyncProvider, task, fetchImpl)).resolves.toEqual({ done: true, bytes: mp4 });
   });
 
+  it('retries a sibling V2 model when the relay has no route for the configured id', async () => {
+    const tried: string[] = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('cloudflare-dns.com')) return dns();
+      if (url === 'https://video.example/v2/video_generation') {
+        const body = JSON.parse(String(init?.body)) as { model: string };
+        tried.push(body.model);
+        if (body.model === 'MiniMax-H3') return Response.json({
+          error: { http_code: '404', message: 'Model "MiniMax-H3" is not supported by any configured account in this group' },
+        }, { status: 404 });
+        return json({ task_id: 'routed-2' });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+    const task = await createMiniMaxV2Task({ ...provider, baseUrl: 'https://video.example/v1', models: ['MiniMax-H3', 'H3-768P'] },
+      { ...request, protocol: 'minimax-v2' }, fetchImpl);
+    expect(task).toEqual({ taskId: 'routed-2', model: 'H3-768P', protocol: 'minimax-v2' });
+    expect(tried).toEqual(['MiniMax-H3', 'H3-768P']);
+  });
+
   it('reports a failed MiniMax V2 task without downloading anything', async () => {
     const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);

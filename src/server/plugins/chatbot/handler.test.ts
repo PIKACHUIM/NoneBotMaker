@@ -1279,6 +1279,68 @@ describe('createChatbotHandler', () => {
     expect(sentReplies).toEqual([]);
   });
 
+  it('synthesizes the model reply for a voice self-introduction request', async () => {
+    const speechProvider: ProviderRecord = {
+      ...provider, id: 'speech-provider', name: 'Fish Audio', baseUrl: 'https://speech.example/v1', apiKey: 'speech-secret',
+      models: ['s2.1-pro-free'], defaultModel: 's2.1-pro-free',
+    };
+    const applicationFetch = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith('/tts')) return new Response(new Uint8Array([0x49, 0x44, 0x33, 0, 0]), { headers: { 'content-type': 'audio/mpeg' } });
+      return Response.json({ choices: [{ message: { content: '我是沃雅妮莎，剧团的首席女高音。' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } });
+    });
+    const sendMedia = vi.fn(async () => undefined);
+    const { deps, sentReplies } = dependencies({
+      fetch: applicationFetch, sendMedia, setState: vi.fn(async () => undefined),
+      findProvider: vi.fn(async (id) => id === speechProvider.id ? speechProvider : provider),
+      findPrice: vi.fn(async (model, unit) => ({ id: unit!, name: model, model, unit: unit!, currency: 'USD' as const, enabled: true, inputCostPerMillion: 0, outputCostPerMillion: 0, createdAt: '', updatedAt: '' })),
+    });
+    await createChatbotHandler(deps)({ ...account, pluginConfig: {
+      voice_model: '', voice_provider_id: 'speech-provider', voice_protocol: 'fish', voice_id: '',
+    } }, message({ text: '用语音自我介绍一下' }));
+    const request = JSON.parse(String(applicationFetch.mock.calls[0][1]?.body));
+    expect(request.tools.some((entry: { function: { name: string } }) => entry.function.name === 'chat_tts')).toBe(true);
+    const call = applicationFetch.mock.calls.find(([url]) => String(url).endsWith('/tts'))!;
+    expect(JSON.parse(String(call[1]?.body))).toMatchObject({ text: '我是沃雅妮莎，剧团的首席女高音。' });
+    expect(sendMedia).toHaveBeenCalledOnce();
+    expect(sentReplies).toEqual([]);
+  });
+
+  it('sings when the request prefixes the song with a language', async () => {
+    const speechProvider: ProviderRecord = {
+      ...provider, id: 'speech-provider', name: 'Fish Audio', baseUrl: 'https://speech.example/v1', apiKey: 'speech-secret',
+      models: ['s2.1-pro-free'], defaultModel: 's2.1-pro-free',
+    };
+    const applicationFetch = vi.fn<typeof fetch>(async (input) => {
+      if (String(input).endsWith('/tts')) return new Response(new Uint8Array([0x49, 0x44, 0x33, 0, 0]), { headers: { 'content-type': 'audio/mpeg' } });
+      return Response.json({ choices: [{ message: { content: '♫ 雪落在湖面 ♫' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } });
+    });
+    const sendMedia = vi.fn(async () => undefined);
+    const { deps } = dependencies({
+      fetch: applicationFetch, sendMedia, setState: vi.fn(async () => undefined),
+      findProvider: vi.fn(async (id) => id === speechProvider.id ? speechProvider : provider),
+      findPrice: vi.fn(async (model, unit) => ({ id: unit!, name: model, model, unit: unit!, currency: 'USD' as const, enabled: true, inputCostPerMillion: 0, outputCostPerMillion: 0, createdAt: '', updatedAt: '' })),
+    });
+    await createChatbotHandler(deps)({ ...account, pluginConfig: {
+      voice_model: '', voice_provider_id: 'speech-provider', voice_protocol: 'fish', voice_id: '',
+    } }, message({ text: '用俄语唱首歌' }));
+    const call = applicationFetch.mock.calls.find(([url]) => String(url).endsWith('/tts'))!;
+    expect(JSON.parse(String(call[1]?.body))).toMatchObject({ text: '[singing] ♫ 雪落在湖面 ♫' });
+    expect(sendMedia).toHaveBeenCalledOnce();
+  });
+
+  it('offers lyric search to singing requests when WebSearch is granted', async () => {
+    const { deps, fetch } = dependencies({
+      logRecord: 'true',
+      findGroup: vi.fn(async () => ({ ...group, toolIds: ['builtin-WebSearch'] })),
+      findTool: vi.fn(async (id) => id === 'builtin-WebSearch'
+        ? { id, name: 'WebSearch', description: '', enabled: true, config: { kind: 'builtin', name: 'WebSearch' }, createdAt: '', updatedAt: '' }
+        : null),
+    });
+    await createChatbotHandler(deps)(account, message({ text: '唱首歌' }));
+    const tools = JSON.parse(String(fetch.mock.calls[0][1]?.body)).tools;
+    expect(tools.some((entry: { function: { name: string } }) => entry.function.name === 'chat_search_lyrics')).toBe(true);
+  });
+
   it('does not expose TTS without persistent voice-send limits', async () => {
     const { deps, fetch } = dependencies({ sendMedia: vi.fn(async () => undefined), findProvider: vi.fn(async () => ({ ...provider, mediaCapabilities: ['speech' as const] })),
       findPrice: vi.fn(async (_model, unit) => ({ id: 'speech-price', name: 'Speech', model: 'tts-1', unit: unit!, currency: 'USD' as const, enabled: true, inputCostPerMillion: 10, outputCostPerMillion: 2, createdAt: '', updatedAt: '' })) });

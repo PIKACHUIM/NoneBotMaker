@@ -111,4 +111,28 @@ describe('free web search parsers', () => {
       engine: 'google_news', results: [{ title: '今日要闻 - 新闻社', url: 'https://news.example/a', snippet: '摘要' }],
     });
   });
+
+  it('returns the first engine that responds instead of waiting for a stalled one', async () => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('cloudflare-dns.com')) return dns();
+      if (url.includes('duckduckgo')) return new Promise<Response>(() => undefined);
+      if (url.includes('baidu')) return new Response('<html><div>wappass.baidu.com/static/captcha</div></html>', { headers: { 'content-type': 'text/html' } });
+      return new Response('<rss><channel><item><title>Fast</title><link>https://fast.example</link><description>s</description></item></channel></rss>', { headers: { 'content-type': 'application/rss+xml' } });
+    });
+    const started = Date.now();
+    await expect(webSearch('test', { engine: 'auto' }, fetchImpl as typeof fetch)).resolves.toMatchObject({
+      engine: 'bing', results: [{ title: 'Fast', url: 'https://fast.example' }],
+    });
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+
+  it('aborts the whole auto search when every engine stalls', async () => {
+    const fetchImpl = vi.fn((_input: RequestInfo | URL, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
+    }));
+    const started = Date.now();
+    await expect(webSearch('test', { engine: 'auto', budgetMs: 150 }, fetchImpl as typeof fetch)).rejects.toThrow(/timed out/);
+    expect(Date.now() - started).toBeLessThan(3_000);
+  });
 });
