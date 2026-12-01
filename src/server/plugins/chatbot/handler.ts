@@ -488,13 +488,14 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
         try { await log('out', part, 'sent', { seq, ...(replyToMessageId ? { replyToMessageId } : {}) }); } catch { postSendLogFailed = true; }
       }
     }
-    async function persistVideoJob(job: PendingVideoJob | null): Promise<void> {
+    async function persistVideoJob(job: PendingVideoJob | null): Promise<boolean> {
       if (job) state.pendingVideoJob = job as unknown as JsonObject;
       else delete state.pendingVideoJob;
-      try { await withTimeout(dependencies.setState?.(key, state) ?? Promise.resolve(), 5_000, 'Video state write'); }
+      try { await withTimeout(dependencies.setState?.(key, state) ?? Promise.resolve(), 5_000, 'Video state write'); return true; }
       catch (error) {
         try { await log('out', '', 'video_state_error', { error: error instanceof Error ? error.message : 'Video state persistence failed.' }); }
         catch { /* Logging failures must not block the video delivery. */ }
+        return false;
       }
     }
     async function abandonVideoJob(job: PendingVideoJob, errorText: string, notify: boolean): Promise<void> {
@@ -677,7 +678,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
               resolution, duration, cost: estimate.cost, pricingSource: estimate.pricingSource,
               ...(estimate.priceId ? { priceId: estimate.priceId } : {}), createdAt: now(), attempts: 0,
             };
-            await persistVideoJob(job);
+            if (!(await persistVideoJob(job))) throw new Error('视频任务状态无法持久化，请稍后再试。');
             try { await withTimeout(dependencies.scheduleWake(account, message, VIDEO_JOB_WAKE_DELAY_SECONDS, VIDEO_JOB_WAKE_REASON), 10_000, 'Video wake scheduling'); }
             catch (error) {
               await log('out', '', 'video_wake_failed', { taskId: job.taskId, error: error instanceof Error ? error.message : 'Wake scheduling failed.' });
@@ -1307,6 +1308,9 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
         ...createUtilityTools(),
         ...createKnowledgeTools(knowledgeContext),
       ];
+      if (tools.some((entry) => entry.definition.function.name === 'WebSearch')) {
+        instructions.push('联网检索要一次查全：新闻类查询只调用一次 WebSearch（limit 6），不要连续换关键词重复搜索；结果不足时直接说明，不要反复重试。');
+      }
       if (memoryEnabled && dependencies.findWorkspaceMemories) {
         tools.push(tool('ProjectMemorySearch', '搜索当前账号范围内的共享项目记忆；仅返回标题与摘要。', { query: { type: 'string', minLength: 1, maxLength: 500 } }, ['query'], async (args) => {
           const query = String(args.query).normalize('NFKC').toLowerCase();

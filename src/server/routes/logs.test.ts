@@ -125,6 +125,34 @@ describe('conversation log filtering', () => {
   });
 });
 
+describe('conversation log pagination', () => {
+  it('counts merged turns instead of raw events and returns a full page of turns', async () => {
+    const now = Date.now();
+    const logs: ConversationLog[] = Array.from({ length: 25 }, (_, index) => {
+      const base = { accountId: 'account-1', groupId: 'group-1', groupExternalId: 'external-1', userId: 'user-1', eventId: `event-${index}`, expiresAt: now + 60_000 };
+      return [
+        { ...base, id: `in-${index}`, direction: 'in' as const, content: `question ${index}`, createdAt: now - (25 - index) * 1_000 },
+        { ...base, id: `model-${index}`, direction: 'out' as const, content: '', status: 'model_completed', createdAt: now - (25 - index) * 1_000 + 100 },
+        { ...base, id: `out-${index}`, direction: 'out' as const, content: `answer ${index}`, status: 'sent', createdAt: now - (25 - index) * 1_000 + 200 },
+      ];
+    }).flat();
+    const bindings: RuntimeBindings = {
+      SYS_PASSWD: 'admin-password', SYS_SECRET: 'test-db-secret', LOG_RECORD: 'true', PLATFORM: 'local', KV: createKV(logs),
+    };
+    const router = createApiRouter();
+    const login = await router.request('/auth/login', {
+      method: 'POST',
+      headers: { Origin: 'http://localhost', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ password: 'admin-password' }),
+    }, bindings);
+    const cookie = login.headers.get('set-cookie')?.split(';')[0] ?? '';
+    const response = await router.request('/logs?page=1&pageSize=20', { headers: { Cookie: cookie } }, bindings);
+    const payload = await response.json() as { items: ConversationLog[]; total: number };
+    expect(payload.items).toHaveLength(20);
+    expect(payload.total).toBe(25);
+  });
+});
+
 describe('conversation log clearing', () => {
   const logs: ConversationLog[] = [
     {
