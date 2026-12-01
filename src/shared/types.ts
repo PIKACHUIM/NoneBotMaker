@@ -185,6 +185,8 @@ export interface PolicyRecord {
   updatedAt: string;
 }
 
+export type ProviderKind = 'text' | 'video' | 'speech';
+
 export interface ProviderRecord {
   id: string;
   name: string;
@@ -192,6 +194,10 @@ export interface ProviderRecord {
   apiKey: string;
   enabled: boolean;
   models: string[];
+  /** Text, video or speech API family. Missing means text for legacy providers. */
+  kind?: ProviderKind;
+  /** Video/speech providers can supply their model when a policy leaves it empty. */
+  defaultModel?: string;
   priceMultiplier?: number;
   mediaCapabilities?: Array<'image' | 'audio' | 'video' | 'file' | 'speech'>;
   createdAt: string;

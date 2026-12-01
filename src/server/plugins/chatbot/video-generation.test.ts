@@ -35,6 +35,48 @@ describe('video generation', () => {
     expect(JSON.parse(String(create?.[1]?.body))).toMatchObject({ model: 'MiniMax-H3', duration: 6, resolution: '768P' });
   });
 
+  it('runs the MiniMax V2 content flow from a /v1 base URL and downloads content.url', async () => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('cloudflare-dns.com')) return dns();
+      if (url === 'https://video.example/v2/video_generation') {
+        expect(JSON.parse(String(init?.body))).toMatchObject({
+          model: 'MiniMax-H3',
+          content: [{ type: 'text', text: request.prompt }],
+          duration: 6,
+          resolution: '768P',
+          ratio: '16:9',
+        });
+        return json({ task_id: 'v2-task' });
+      }
+      if (url === 'https://video.example/v2/query/video_generation/v2-task') return json({
+        task: { id: 'v2-task', status: 'succeeded', content: { url: 'https://cdn.example.com/v2.mp4' } },
+      });
+      if (url === 'https://cdn.example.com/v2.mp4') return new Response(mp4, { headers: { 'content-type': 'video/mp4' } });
+      throw new Error(`Unexpected URL ${url}`);
+    });
+    const result = await generateVideo({ ...provider, baseUrl: 'https://video.example/v1', models: ['MiniMax-H3'] },
+      { ...request, protocol: 'minimax-v2' }, null, fetchImpl, { pollIntervalMs: 0, maxPolls: 2 });
+    expect(result).toMatchObject({ bytes: mp4, protocol: 'minimax-v2', model: 'MiniMax-H3' });
+  });
+
+  it('falls back to the authenticated MiniMax V2 content endpoint when no public URL is returned', async () => {
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('cloudflare-dns.com')) return dns();
+      if (url === 'https://video.example/v2/video_generation') return json({ task_id: 'v2-task' });
+      if (url === 'https://video.example/v2/query/video_generation/v2-task') return json({ task: { status: 'succeeded' } });
+      if (url === 'https://video.example/v2/video_generation/v2-task/content') {
+        expect((init?.headers as Record<string, string>).authorization).toBe('Bearer private-key');
+        return new Response(mp4, { headers: { 'content-type': 'video/mp4' } });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+    const result = await generateVideo({ ...provider, baseUrl: 'https://video.example/v1', models: ['MiniMax-H3'] },
+      { ...request, protocol: 'minimax-v2' }, null, fetchImpl, { pollIntervalMs: 0, maxPolls: 2 });
+    expect(result.bytes).toEqual(mp4);
+  });
+
   it('supports OpenAI-style /videos tasks and falls back to the per-second price for HD', async () => {
     const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);

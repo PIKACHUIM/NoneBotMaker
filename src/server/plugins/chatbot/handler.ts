@@ -492,13 +492,14 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
       const providerId = configString(record.config, 'providerId');
       const videoModel = configString(record.config, 'model');
       const videoProvider = providerId ? await dependencies.findProvider(providerId) : null;
-      if (!videoProvider?.enabled || !videoModel || !videoProvider.models.includes(videoModel)) return null;
+      const resolvedVideoModel = videoModel || videoProvider?.defaultModel || '';
+      if (!videoProvider?.enabled || !resolvedVideoModel || !videoProvider.models.includes(resolvedVideoModel)) return null;
       const fallbackCostPerSecond = configNumber(record.config, 'fallbackCostPerSecond', 0, 0);
       if (fallbackCostPerSecond <= 0) return null;
       const protocol = configString(record.config, 'protocol', 'minimax');
-      if (!['minimax', 'openai', 'veo'].includes(protocol)) return null;
+      if (!['minimax', 'minimax-v2', 'openai', 'veo'].includes(protocol)) return null;
       secrets.push(videoProvider.apiKey);
-      const videoPrice = await dependencies.findPrice?.(videoModel);
+      const videoPrice = await dependencies.findPrice?.(resolvedVideoModel);
       const configuredResolution = configString(mediaConfig, 'media_video_resolution', configString(record.config, 'resolution', '768P'));
       const resolution: VideoResolution = configuredResolution === '1080P' ? '1080P' : '768P';
       const duration = Math.trunc(configNumber(mediaConfig, 'media_video_duration', configNumber(record.config, 'duration', 6, 1, 30), 1, 30));
@@ -506,7 +507,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
         { prompt: { type: 'string', minLength: 1, maxLength: 4096 } }, ['prompt'], async (args) => {
           if (!(await dependencies.isWithinCostLimits(billingGroup, now()))) throw new Error('Video generation budget has been reached.');
           const request: VideoGenerationRequest = {
-            model: videoModel, prompt: String(args.prompt), duration, resolution,
+            model: resolvedVideoModel, prompt: String(args.prompt), duration, resolution,
             protocol: protocol as VideoProtocol, fallbackCostPerSecond,
           };
           let result;
@@ -515,16 +516,16 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
             if (error instanceof VideoGenerationAttemptError) {
               if (error.billable) {
                 await dependencies.recordGroupCost(billingGroup, error.estimatedCost, now());
-                await log('out', '', 'video_cost_estimated', { model: videoModel, providerId, resolution, duration,
+                await log('out', '', 'video_cost_estimated', { model: resolvedVideoModel, providerId, resolution, duration,
                   cost: error.estimatedCost, estimated: true, pricingSource: error.pricingSource, error: error.message });
               } else {
-                await log('out', '', 'video_failed', { model: videoModel, providerId, resolution, duration, error: error.message });
+                await log('out', '', 'video_failed', { model: resolvedVideoModel, providerId, resolution, duration, error: error.message });
               }
             }
             throw error;
           }
           await dependencies.recordGroupCost(billingGroup, result.cost, now());
-          await log('out', '', 'video_completed', { model: result.model, requestedModel: videoModel, protocol: result.protocol, providerId, resolution: result.resolution, duration: result.duration,
+          await log('out', '', 'video_completed', { model: result.model, requestedModel: resolvedVideoModel, protocol: result.protocol, providerId, resolution: result.resolution, duration: result.duration,
             cost: result.cost, pricingSource: result.pricingSource, estimated: result.estimated, priceId: result.priceId,
             media: { type: 'video', contentType: result.contentType, size: result.bytes.byteLength } });
           if (!(await (dependencies.reserveOutbound ?? reserveOutbound)(key, 1, now(), Math.trunc(configNumber(config, 'bridge_max_messages_per_minute', 6, 1, 60))))) throw new Error('Outbound message rate limit reached after video generation.');
@@ -534,7 +535,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
           sentCount += 1; toolSendSucceeded = true;
           try { await log('out', '[生成视频]', 'sent', { seq, media: { type: 'video', contentType: result.contentType, size: result.bytes.byteLength } }); }
           catch { postSendLogFailed = true; }
-          return JSON.stringify({ sent: true, model: videoModel, resolution: result.resolution, duration: result.duration, estimated: result.estimated });
+          return JSON.stringify({ sent: true, model: resolvedVideoModel, resolution: result.resolution, duration: result.duration, estimated: result.estimated });
         });
       return { ...entry, custom: { id: record.id, host: new URL(videoProvider.baseUrl).hostname, approvalRequired: true } };
     }
@@ -1240,9 +1241,10 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
         return 'media sent';
       }));
       let speechSender: ((text: string) => Promise<void>) | undefined;
-      const voiceModel = configString(config, 'voice_model').trim();
-      const speechProviderId = voiceModel ? configString(config, 'voice_provider_id').trim() : '';
+      const configuredVoiceModel = configString(config, 'voice_model').trim();
+      const speechProviderId = configString(config, 'voice_provider_id').trim();
       const speechProvider = speechProviderId ? await dependencies.findProvider(speechProviderId) : provider;
+      const voiceModel = configuredVoiceModel || (speechProviderId ? speechProvider?.defaultModel ?? '' : '');
       if (speechProvider?.apiKey && speechProvider.apiKey !== provider.apiKey) secrets.push(speechProvider.apiKey);
       if (voiceModel && speechProviderId && !speechProvider?.enabled) {
         await log('out', '', 'speech_provider_unavailable', { providerId: speechProviderId, found: Boolean(speechProvider) });

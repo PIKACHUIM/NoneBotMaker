@@ -9,7 +9,7 @@ const DEFAULT_MAX_POLLS = 30;
 const VEO_FALLBACKS = ['veo-3.1-generate-preview', 'veo-3.1-fast-generate-preview', 'veo-3.0-generate-001', 'veo-2.0-generate-001'];
 const OPENAI_VIDEO_FALLBACKS = ['sora-2', 'sora-2-pro', 'veo-3.1', 'veo-3.1-fast', 'kling-v2.5', 'kling-v2.1', 'seedance-2.5', 'runway-gen4-turbo'];
 
-export type VideoProtocol = 'minimax' | 'openai' | 'veo';
+export type VideoProtocol = 'minimax' | 'minimax-v2' | 'openai' | 'veo';
 export type VideoResolution = '768P' | '1080P';
 
 export interface VideoGenerationRequest {
@@ -128,6 +128,94 @@ async function downloadVideo(url: string, fetchImpl: typeof fetch, headers: Reco
   if (!bytes.length) throw new Error('Video download was empty.');
   assertMp4(bytes);
   return bytes;
+}
+
+/** MiniMax V2 lives under /v2 on the same host even when the configured base URL ends in /v1. */
+function minimaxV2Endpoint(baseUrl: string, path: string): string {
+  const url = publicHttpsUrl(baseUrl);
+  if (url.search || url.hash) throw new Error('Video provider URL cannot contain query parameters or a fragment.');
+  let pathname = url.pathname.replace(/\/+$/, '');
+  pathname = pathname.replace(/\/v1$/i, '/v2');
+  if (!/\/v2$/i.test(pathname)) pathname = `${pathname}/v2`;
+  url.pathname = `${pathname}/${path.replace(/^\/+/, '')}`;
+  return url.toString();
+}
+
+function minimaxV2Resolution(resolution: VideoResolution): '768P' | '2K' {
+  return resolution === '1080P' ? '2K' : '768P';
+}
+
+async function downloadMiniMaxV2Content(provider: ProviderRecord, taskId: string, fetchImpl: typeof fetch): Promise<Uint8Array> {
+  const response = await safeFetch(minimaxV2Endpoint(provider.baseUrl, `video_generation/${encodeURIComponent(taskId)}/content`), {
+    headers: { authorization: `Bearer ${provider.apiKey}`, accept: 'video/mp4,video/*;q=0.9' },
+  }, fetchImpl, 120_000);
+  const mime = (response.headers.get('content-type') ?? '').split(';')[0].trim().toLowerCase();
+  if (mime === 'application/json') {
+    const payload = await requestJson(response, 'Video content');
+    const url = deepString(payload, 'url') ?? deepString(payload, 'content', 'url') ?? deepString(payload, 'video', 'url');
+    if (!url) throw new Error('Video provider did not return video data.');
+    return downloadVideo(url, fetchImpl);
+  }
+  const bytes = await boundedBytes(response, MAX_VIDEO_BYTES);
+  if (!bytes.length) throw new Error('Video download was empty.');
+  assertMp4(bytes);
+  return bytes;
+}
+
+async function generateMiniMaxV2(
+  provider: ProviderRecord,
+  request: VideoGenerationRequest,
+  fetchImpl: typeof fetch,
+  pollIntervalMs: number,
+  maxPolls: number,
+): Promise<Uint8Array> {
+  // H3 accepts 4–15 second clips; H3-Max variants start at 5 seconds.
+  const minimum = /H3-(?:Max|Max-Turbo)/i.test(request.model) ? 5 : 4;
+  const seconds = Math.min(15, Math.max(minimum, request.duration));
+  const headers = { authorization: `Bearer ${provider.apiKey}`, 'content-type': 'application/json', accept: 'application/json' };
+  const created = await requestJson(await safeFetch(minimaxV2Endpoint(provider.baseUrl, 'video_generation'), {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model: request.model,
+      content: [{ type: 'text', text: request.prompt }],
+      duration: seconds,
+      resolution: minimaxV2Resolution(request.resolution),
+      ratio: '16:9',
+    }),
+  }, fetchImpl, 60_000), 'Video provider');
+  const statusError = remoteStatusError(created);
+  if (statusError) throw new Error(statusError);
+  const taskId = deepString(created, 'task_id') ?? deepString(created, 'task', 'id') ?? deepString(created, 'id');
+  if (!taskId || !/^[\w.:-]{1,256}$/.test(taskId)) throw new Error('Video provider did not return a task id.');
+
+  for (let poll = 0; poll < maxPolls; poll += 1) {
+    if (poll > 0) await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+    const status = await requestJson(await safeFetch(minimaxV2Endpoint(provider.baseUrl, `query/video_generation/${encodeURIComponent(taskId)}`), {
+      headers: { authorization: `Bearer ${provider.apiKey}`, accept: 'application/json' },
+    }, fetchImpl, 30_000), 'Video status');
+    const task = status.task && typeof status.task === 'object' && !Array.isArray(status.task)
+      ? status.task as Record<string, unknown> : status;
+    const error = remoteStatusError(task) ?? remoteStatusError(status);
+    if (error) throw new Error(error);
+    const state = (deepString(task, 'status') ?? deepString(status, 'status') ?? '').toLowerCase();
+    const failure = deepString(task, 'error', 'message') ?? deepString(status, 'error', 'message');
+    if (failure) throw new Error(failure);
+    if (['failed', 'cancelled', 'canceled', 'error'].includes(state)) throw new Error('Video generation failed.');
+    const downloadUrl = deepString(task, 'content', 'url') ?? deepString(status, 'content', 'url')
+      ?? deepString(task, 'video_url') ?? deepString(status, 'video_url');
+    if (downloadUrl) {
+      try { return await downloadVideo(downloadUrl, fetchImpl); }
+      catch (reason) {
+        // Relayed result URLs can be private; fall back to the authenticated content endpoint.
+        if (!/Remote request failed \(401\)|unauthor/i.test(reason instanceof Error ? reason.message : String(reason))) throw reason;
+      }
+    }
+    if (['succeeded', 'success', 'completed', 'done'].includes(state)) {
+      return downloadMiniMaxV2Content(provider, taskId, fetchImpl);
+    }
+  }
+  throw new Error('Video generation timed out before the provider returned a file.');
 }
 
 async function generateMiniMax(
@@ -374,7 +462,7 @@ export async function generateVideo(
   if (!prompt || Array.from(prompt).length > 4096 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(prompt)) throw new Error('Invalid video prompt.');
   if (!Number.isSafeInteger(request.duration) || request.duration < 1 || request.duration > 30) throw new Error('Video duration must be 1–30 seconds.');
   if (!['768P', '1080P'].includes(request.resolution)) throw new Error('Invalid video resolution.');
-  if (!['minimax', 'openai', 'veo'].includes(request.protocol)) throw new Error('Invalid video protocol.');
+  if (!['minimax', 'minimax-v2', 'openai', 'veo'].includes(request.protocol)) throw new Error('Invalid video protocol.');
   if (!validMoney(request.fallbackCostPerSecond) || request.fallbackCostPerSecond <= 0) throw new Error('A positive per-second fallback price is required.');
   const multiplier = provider.priceMultiplier ?? 1;
   if (!Number.isFinite(multiplier) || multiplier <= 0 || multiplier > 1_000) throw new Error('Invalid provider price multiplier.');
@@ -393,7 +481,9 @@ export async function generateVideo(
     let bytes: Uint8Array;
     let usedModel = effectiveModel;
     let usedProtocol = request.protocol;
-    if (request.protocol === 'minimax') {
+    if (request.protocol === 'minimax-v2') {
+      bytes = await generateMiniMaxV2(provider, request, fetchImpl, pollIntervalMs, maxPolls);
+    } else if (request.protocol === 'minimax') {
       bytes = await generateMiniMax(provider, request, fetchImpl, pollIntervalMs, maxPolls);
     } else if (request.protocol === 'veo') {
       try {

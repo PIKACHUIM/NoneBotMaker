@@ -168,7 +168,14 @@ function normalizedRecord(kind: RecordKind, data: JsonObject, id: string, create
       };
     }
     case 'providers': {
-      const mediaCapabilities = data.mediaCapabilities === undefined ? ['image'] : stringArrayField(data, 'mediaCapabilities');
+      const kind = stringField(data, 'kind', 'text');
+      if (!['text', 'video', 'speech'].includes(kind)) throw new ApiError(400, 'invalid_provider_kind');
+      const models = [...new Set(stringArrayField(data, 'models').map((model) => model.trim()).filter(Boolean))];
+      const defaultModel = kind === 'text' ? '' : stringField(data, 'defaultModel', '').trim();
+      if (defaultModel && !models.includes(defaultModel)) models.push(defaultModel);
+      const mediaCapabilities = kind === 'text'
+        ? data.mediaCapabilities === undefined ? ['image'] : stringArrayField(data, 'mediaCapabilities')
+        : [];
       if (mediaCapabilities.some((value) => !['image', 'audio', 'video', 'file', 'speech'].includes(value))) {
         throw new ApiError(400, 'invalid_mediaCapabilities');
       }
@@ -178,7 +185,9 @@ function normalizedRecord(kind: RecordKind, data: JsonObject, id: string, create
         baseUrl: stringField(data, 'baseUrl', ''),
         apiKey: stringField(data, 'apiKey', ''),
         enabled: booleanField(data, 'enabled', true),
-        models: stringArrayField(data, 'models'),
+        kind,
+        ...(defaultModel ? { defaultModel } : {}),
+        models,
         priceMultiplier: numberField(data, 'priceMultiplier', 1, 0),
         mediaCapabilities: [...new Set(mediaCapabilities)],
       };

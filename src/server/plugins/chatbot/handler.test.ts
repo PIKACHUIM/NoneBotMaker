@@ -142,8 +142,8 @@ describe('createChatbotHandler', () => {
       setState: vi.fn(async (_key: string, next: JsonObject) => { state = next; }),
     });
     await createChatbotHandler(deps)(account, message());
-    expect(sentReplies).toEqual(['思考过程：\nplanned answer', 'hello back']);
-    expect(state.runtimeActivity).toMatchObject({ phase: 'completed', reasoning: 'planned answer', reply: 'hello back', tools: [] });
+    expect(sentReplies).toEqual(['思考过程：\nplanned answer\n\nhello back']);
+    expect(state.runtimeActivity).toMatchObject({ phase: 'completed', reasoning: 'planned answer', reply: '思考过程：\nplanned answer\n\nhello back', tools: [] });
   });
 
   it('transcribes an attachment with the configured understanding model before the chat request', async () => {
@@ -554,6 +554,46 @@ describe('createChatbotHandler', () => {
     expect(sendMedia).toHaveBeenCalledOnce();
     expect(sendMedia.mock.calls[0][3]).toMatchObject({ type: 'video', contentType: 'video/mp4', bytes: videoBytes });
     expect(deps.recordGroupCost).toHaveBeenCalledWith(expect.any(Object), 0.48, 1_000);
+  });
+
+  it('uses the provider default model and MiniMax V2 content flow for video', async () => {
+    const videoBytes = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 0, 0]);
+    const sendMedia = vi.fn(async (_bot: QQAccountContext, _target: string, _messageId: string, _media: OutboundMedia, _options: ReplyOptions) => undefined);
+    let chatRounds = 0;
+    const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === 'https://video.example/v2/video_generation') {
+        expect(JSON.parse(String(init?.body))).toMatchObject({
+          model: 'MiniMax-H3', content: [{ type: 'text', text: 'waves' }], duration: 5, resolution: '768P', ratio: '16:9',
+        });
+        return Response.json({ task_id: 'v2-task' });
+      }
+      if (url === 'https://video.example/v2/query/video_generation/v2-task') return Response.json({
+        task: { status: 'succeeded', content: { url: 'https://cdn.example.com/v2.mp4' } },
+      });
+      if (url === 'https://cdn.example.com/v2.mp4') return new Response(videoBytes, { headers: { 'content-type': 'video/mp4' } });
+      chatRounds += 1;
+      return Response.json({ choices: [{ message: chatRounds === 1
+        ? { content: '', tool_calls: [{ id: 'video-call', type: 'function', function: { name: 'chat_generate_video', arguments: '{"prompt":"waves"}' } }] }
+        : { content: 'done' } }], usage: { prompt_tokens: 10, completion_tokens: 5 } });
+    });
+    const toolRecord = { id: 'builtin-chat-generate-video', name: 'Video', description: '', enabled: true,
+      config: { kind: 'builtin', name: 'chat_generate_video', providerId: 'video-provider',
+        protocol: 'minimax-v2', resolution: '768P', duration: 5, fallbackCostPerSecond: 0.2 }, createdAt: '', updatedAt: '' };
+    const { deps, writtenLogs } = dependencies({ fetch, sendMedia, logRecord: 'true',
+      findGroup: vi.fn(async () => ({ ...group, config: { media_video_enabled: true }, toolIds: [toolRecord.id], toolApprovalMode: 'all-allow' as const })),
+      findTool: vi.fn(async (id) => id === toolRecord.id ? toolRecord : null),
+      findProvider: vi.fn(async (id) => id === 'video-provider'
+        ? { ...provider, id, baseUrl: 'https://video.example/v1', models: ['MiniMax-H3'], defaultModel: 'MiniMax-H3' } : provider),
+      findPrice: vi.fn(async (model) => model === 'MiniMax-H3'
+        ? { id: 'v2-price', model, name: 'H3', enabled: true, currency: 'USD' as const, unit: 'tokens' as const, inputCostPerMillion: 0, outputCostPerMillion: 0, videoCostPerSecond: 0.08, createdAt: '', updatedAt: '' }
+        : { id: 'text-price', model, name: 'text', enabled: true, currency: 'USD' as const, unit: 'tokens' as const, inputCostPerMillion: 1, outputCostPerMillion: 2, createdAt: '', updatedAt: '' }),
+    });
+    await createChatbotHandler(deps)(account, message());
+    expect(sendMedia).toHaveBeenCalledOnce();
+    expect(sendMedia.mock.calls[0][3]).toMatchObject({ type: 'video', bytes: videoBytes });
+    const completed = writtenLogs.mock.calls.flatMap(([logs]) => logs).find((item) => item.status === 'video_completed');
+    expect(completed?.details).toMatchObject({ requestedModel: 'MiniMax-H3', protocol: 'minimax-v2' });
   });
 
   it('exposes the video tool even when the provider only advertises image input capability', async () => {
@@ -1159,6 +1199,7 @@ describe('createChatbotHandler', () => {
   it('synthesizes the model reply when the model skips chat_tts for a singing request', async () => {
     const speechProvider: ProviderRecord = {
       ...provider, id: 'speech-provider', name: 'Fish Audio', baseUrl: 'https://speech.example/v1', apiKey: 'speech-secret',
+      models: ['s2.1-pro-free'], defaultModel: 's2.1-pro-free',
     };
     const applicationFetch = vi.fn<typeof fetch>(async (input) => {
       if (String(input).endsWith('/tts')) return new Response(new Uint8Array([0x49, 0x44, 0x33, 0, 0]), { headers: { 'content-type': 'audio/mpeg' } });
@@ -1171,9 +1212,10 @@ describe('createChatbotHandler', () => {
       findPrice: vi.fn(async (model, unit) => ({ id: unit!, name: model, model, unit: unit!, currency: 'USD' as const, enabled: true, inputCostPerMillion: 0, outputCostPerMillion: 0, createdAt: '', updatedAt: '' })),
     });
     await createChatbotHandler(deps)({ ...account, pluginConfig: {
-      voice_model: 's2.1-pro-free', voice_provider_id: 'speech-provider', voice_protocol: 'fish', voice_id: '',
+      voice_model: '', voice_provider_id: 'speech-provider', voice_protocol: 'fish', voice_id: '',
     } }, message({ text: '唱首歌' }));
     const call = applicationFetch.mock.calls.find(([url]) => String(url).endsWith('/tts'))!;
+    expect(new Headers(call[1]?.headers).get('model')).toBe('s2.1-pro-free');
     expect(JSON.parse(String(call[1]?.body))).toMatchObject({ text: '[singing] ♫ 雪落在湖面 ♫' });
     expect(sendMedia).toHaveBeenCalledOnce();
     expect(sentReplies).toEqual([]);

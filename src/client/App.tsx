@@ -88,6 +88,7 @@ import type {
   PolicyType,
   ProjectMemoryRecord,
   MemoryType,
+  ProviderKind,
   ProviderRecord,
   ScheduleRecord,
 } from '../shared/types';
@@ -131,7 +132,7 @@ const pageTitles: Record<AdminPage, { title: string; eyebrow: string; descriptio
   accounts: { title: '平台账号', eyebrow: 'RUNTIME / ACCOUNTS', description: '配置机器人账号凭据与账号范围内的共享项目记忆。' },
   groups: { title: '群聊管理', eyebrow: 'RUNTIME / GROUPS', description: '绑定群聊或私聊，选择复用策略，只保留此群独有的覆盖。' },
   conversations: { title: '会话管理', eyebrow: 'RUNTIME / SESSIONS', description: '查看连接状态、待审批操作、聊天记录与记忆；临时控制只作用于当前会话。' },
-  providers: { title: '模型接口', eyebrow: 'MODEL / INTERFACES', description: '管理兼容 API 地址、密钥与供应商支持的模型。' },
+  providers: { title: '模型接口', eyebrow: 'MODEL / INTERFACES', description: '按文本、视频、语音分类管理 API 地址、密钥、模型与默认模型。' },
   prices: { title: '模型价格', eyebrow: 'MODEL / PRICING', description: '登记文本与图像模型单价、来源和价格核对日期。' },
   budgets: { title: '费用限制', eyebrow: 'MODEL / BUDGETS', description: '集中管理可复用预算，群聊只选择费用策略。' },
   identities: { title: '身份策略', eyebrow: 'MODEL / IDENTITY', description: '集中定义人设、基础规则、聊天模型与能力授权。' },
@@ -195,6 +196,14 @@ function parseTimestamp(value?: string) {
 
 function policyName(policies: PolicyRecord[], type: PolicyType, id?: string): string {
   return policies.find((item) => item.type === type && item.id === id)?.name ?? '';
+}
+
+function providerKind(provider: ProviderRecord): ProviderKind {
+  return provider.kind ?? 'text';
+}
+
+function enabledProviders(providers: ProviderRecord[], kind: ProviderKind): ProviderRecord[] {
+  return providers.filter((item) => item.enabled && providerKind(item) === kind);
 }
 
 const policyTypeNames: Record<PolicyType, string> = { dialog: '对话策略', voice: '语音策略', identity: '身份策略', memory: '记忆策略', cost: 'AI 费用策略' };
@@ -1027,16 +1036,16 @@ function ToolsPanel({ data, providers, prices, onRefresh, onError }: { data: Lib
           <Alert type="warning" showIcon message={tr('目标 URL 的内网地址、重定向和非 JSON 响应由服务端拒绝；请勿将密钥写在 URL 中。')} />
         </> : isImageTool ? <>
           <Alert type="info" showIcon message={tr('生图工具默认关闭，启用前必须配置真实供应商、图像模型与每张兜底价。')} />
-          <Form.Item name={['config', 'providerId']} label={tr('AI 供应商')} rules={[{ required: true, message: tr('请选择AI供应商') }]}><Select options={providers.filter((item) => item.enabled).map((item) => ({ value: item.id, label: item.name }))} /></Form.Item>
+          <Form.Item name={['config', 'providerId']} label={tr('AI 供应商')} rules={[{ required: true, message: tr('请选择AI供应商') }]}><Select options={enabledProviders(providers, 'text').map((item) => ({ value: item.id, label: item.name }))} /></Form.Item>
           <Form.Item name={['config', 'model']} label={tr('图像模型')} rules={[{ required: true, message: tr('请选择模型') }]}><Select showSearch onChange={(model: string) => { if (!/^gpt-image-2\.5-(?:flare|sunburst)(?:-\d{4}-\d{2}-\d{2})?$/.test(model) && ['xhigh', 'max'].includes(String(form.getFieldValue(['config', 'quality'])))) form.setFieldValue(['config', 'quality'], 'low'); }} options={prices.filter((item) => item.enabled && (providers.find((provider) => provider.id === providerId)?.models.includes(item.model) ?? true)).map((item) => ({ value: item.model, label: item.model }))} /></Form.Item>
           <div className="form-grid two-cols"><Form.Item name={['config', 'size']} label={tr('尺寸')}><Select options={['1024x1024', '1536x1024', '1024x1536'].map((value) => ({ value, label: value }))} /></Form.Item><Form.Item name={['config', 'quality']} label={tr('质量')}><Select options={['low', 'medium', 'high', ...(supportsExtendedImageQuality ? ['xhigh', 'max'] : [])].map((value) => ({ value, label: value }))} /></Form.Item></div>
           <Form.Item name={['config', 'fallbackCostPerImage']} label={tr('每张兜底价（USD）')} extra={tr('接口不返回可计费用量时按此价计费；启用前必须大于 0。')}><InputNumber min={0} precision={4} addonBefore="$" className="full-width" /></Form.Item>
         </> : isVideoTool ? <>
-          <Alert type="info" showIcon message={tr('视频工具默认关闭，启用前必须配置真实供应商、视频模型与每秒兜底价。')} description={tr('MiniMax 使用官方异步任务接口；OpenAI 兼容接口使用 /videos 任务与内容下载。QQ 富媒体单文件上限 5 MB，其他平台受各自接口限制。')} />
-          <Form.Item name={['config', 'providerId']} label={tr('AI 供应商')} rules={[{ required: true, message: tr('请选择AI供应商') }]}><Select options={providers.filter((item) => item.enabled).map((item) => ({ value: item.id, label: item.name }))} /></Form.Item>
+          <Alert type="info" showIcon message={tr('视频工具默认关闭，启用前必须配置真实供应商、视频模型与每秒兜底价。')} description={tr('MiniMax 使用官方异步任务接口；MiniMax V2 使用 /v2/video_generation；OpenAI 兼容接口使用 /videos 任务与内容下载。QQ 富媒体单文件上限 5 MB，其他平台受各自接口限制。')} />
+          <Form.Item name={['config', 'providerId']} label={tr('AI 供应商')} rules={[{ required: true, message: tr('请选择AI供应商') }]}><Select options={enabledProviders(providers, 'video').map((item) => ({ value: item.id, label: item.name }))} onChange={(id: string) => { const selected = providers.find((item) => item.id === id); form.setFieldValue(['config', 'model'], selected?.defaultModel || selected?.models[0] || ''); }} /></Form.Item>
           <Form.Item name={['config', 'model']} label={tr('视频模型')} rules={[{ required: true, message: tr('请选择模型') }]}><Select showSearch options={(providers.find((item) => item.id === providerId)?.models ?? []).map((model) => ({ value: model, label: model }))} /></Form.Item>
           <div className="form-grid two-cols">
-            <Form.Item name={['config', 'protocol']} label={tr('接口协议')}><Select options={[{ value: 'minimax', label: tr('MiniMax 官方异步任务') }, { value: 'openai', label: tr('OpenAI 兼容 /videos') }, { value: 'veo', label: tr('Google Veo 长任务') }]} /></Form.Item>
+            <Form.Item name={['config', 'protocol']} label={tr('接口协议')}><Select options={[{ value: 'minimax', label: tr('MiniMax 官方异步任务') }, { value: 'minimax-v2', label: tr('MiniMax V2 /v2/video_generation') }, { value: 'openai', label: tr('OpenAI 兼容 /videos') }, { value: 'veo', label: tr('Google Veo 长任务') }]} /></Form.Item>
             <Form.Item name={['config', 'resolution']} label={tr('默认分辨率')}><Select options={[{ value: '768P', label: '768P' }, { value: '1080P', label: '1080P / 2K' }]} /></Form.Item>
           </div>
           <div className="form-grid two-cols">
@@ -1963,7 +1972,7 @@ function GroupsPage({ groups, accounts, providers, policies, tools, libraries, o
         <div className="form-section-heading"><span>{tr('媒体理解')}</span><small>{tr('图片 / 音频 / 视频转写')}</small></div>
         <div className="form-grid three-cols">
           <Form.Item name={['config', 'media_understanding_provider_id']} label={tr('理解供应商')} extra={tr('留空则只按当前对话模型的媒体能力处理。')}>
-            <Select allowClear placeholder={tr('跟随对话模型')} options={providers.filter((item) => item.enabled).map((item) => ({ value: item.id, label: item.name }))}
+            <Select allowClear placeholder={tr('跟随对话模型')} options={enabledProviders(providers, 'text').map((item) => ({ value: item.id, label: item.name }))}
               onChange={() => form.setFieldValue(['config', 'media_understanding_model'], undefined)} />
           </Form.Item>
           <Form.Item name={['config', 'media_understanding_model']} label={tr('理解模型')} extra={tr('Gemini 模型可直接读取音频和视频。')}>
@@ -1983,7 +1992,7 @@ function GroupsPage({ groups, accounts, providers, policies, tools, libraries, o
         </div>
         <div className="form-section-heading"><span>04 / {tr('仅此群的差异')}</span><small>{tr('可选覆盖')}</small></div>
         <div className="form-grid two-cols">
-          <Form.Item name="providerId" label={tr('AI供应商覆盖')} extra={tr('供应商与模型必须成组覆盖；两项留空继承身份策略。')}><Select allowClear placeholder={tr('继承身份策略')} options={providers.filter((item) => item.enabled).map((item) => ({ label: item.name, value: item.id }))} /></Form.Item>
+          <Form.Item name="providerId" label={tr('AI供应商覆盖')} extra={tr('供应商与模型必须成组覆盖；两项留空继承身份策略。')}><Select allowClear placeholder={tr('继承身份策略')} options={enabledProviders(providers, 'text').map((item) => ({ label: item.name, value: item.id }))} /></Form.Item>
           <Form.Item name="model" label={tr('模型覆盖')}><AutoComplete options={provider?.models.map((model) => ({ label: model, value: model })) ?? []} placeholder={tr('继承身份策略或输入模型 ID')} filterOption /></Form.Item>
         </div>
         <Form.Item name="systemPrompt" label={tr('群专属追加规则')} extra={tr('只追加在身份基础规则之后；人设仅在身份策略编辑，/role 激活时优先使用角色卡。')}><Input.TextArea rows={3} placeholder={tr('此群独有的行为要求；留空使用身份基础规则')} /></Form.Item>
@@ -2159,10 +2168,10 @@ function PolicyPanel({ type, data, providers, libraries, tools = [], onRefresh, 
       <Form form={form} layout="vertical" requiredMark={false} onFinish={save}>
         <Form.Item name="name" label={tr('策略名称')} rules={[{ required: true, message: tr('请输入名称') }]}><Input placeholder={tr('例如：群聊默认身份')} /></Form.Item>
         <Form.Item name="description" label={tr('策略说明')}><Input.TextArea rows={2} placeholder={tr('说明该策略的适用范围')} /></Form.Item>
-        {type === 'voice' && <Form.Item name="providerId" label={tr('语音供应商')} extra={tr('留空则沿用群聊或身份策略的对话供应商；Fish Audio 等独立语音供应商请在这里选择。')}><Select allowClear placeholder={tr('沿用对话供应商')} options={providers.filter((item) => item.enabled).map((item) => ({ label: item.name, value: item.id }))} /></Form.Item>}
+        {type === 'voice' && <Form.Item name="providerId" label={tr('语音供应商')} extra={tr('留空则沿用群聊或身份策略的对话供应商；Fish Audio 等独立语音供应商请在这里选择。')}><Select allowClear placeholder={tr('沿用对话供应商')} options={enabledProviders(providers, 'speech').map((item) => ({ label: item.name, value: item.id }))} onChange={(id: string) => { const selected = providers.find((item) => item.id === id); if (selected?.defaultModel) form.setFieldValue(['config', 'voice_model'], selected.defaultModel); }} /></Form.Item>}
         {isIdentity && <>
           <div className="form-grid two-cols">
-            <Form.Item name="providerId" label={tr('AI供应商')}><Select allowClear placeholder={tr('沿用插件默认')} options={providers.filter((item) => item.enabled).map((item) => ({ label: item.name, value: item.id }))} /></Form.Item>
+            <Form.Item name="providerId" label={tr('AI供应商')}><Select allowClear placeholder={tr('沿用插件默认')} options={enabledProviders(providers, 'text').map((item) => ({ label: item.name, value: item.id }))} /></Form.Item>
             <Form.Item name="model" label={tr('模型')}><AutoComplete options={provider?.models.map((model) => ({ label: model, value: model })) ?? []} placeholder={tr('选择或输入模型 ID')} filterOption /></Form.Item>
           </div>
           <Form.Item name="voicePolicyId" label={tr('默认语音策略')} extra={tr('会话未单独选择语音策略时继承此默认值。')}><Select allowClear placeholder={tr('不继承')} options={voicePolicies.map((item) => ({ label: item.name, value: item.id }))} /></Form.Item>
@@ -2200,15 +2209,23 @@ function ProvidersPanel({ data, onRefresh, onError }: { data: ProviderRecord[]; 
   const [discovering, setDiscovering] = useState(false);
   const editing = data.find((item) => item.id === drawer.editingId);
   const models = Form.useWatch('models', { form, preserve: true }) as string[] | undefined;
+  const kind = (Form.useWatch('kind', { form, preserve: true }) as ProviderKind | undefined) ?? editing?.kind ?? 'text';
   useEffect(() => {
     if (!drawer.open) return;
     form.resetFields();
-    form.setFieldsValue({ name: editing?.name ?? '', baseUrl: editing?.baseUrl ?? '', apiKey: '', enabled: editing?.enabled ?? true, models: editing?.models ?? [], priceMultiplier: editing?.priceMultiplier ?? 1, mediaCapabilities: editing?.mediaCapabilities ?? ['image'] });
+    form.setFieldsValue({ name: editing?.name ?? '', baseUrl: editing?.baseUrl ?? '', apiKey: '', enabled: editing?.enabled ?? true, kind: editing?.kind ?? 'text', models: editing?.models ?? [], defaultModel: editing?.defaultModel ?? '', priceMultiplier: editing?.priceMultiplier ?? 1, mediaCapabilities: editing?.mediaCapabilities ?? ['image'] });
   }, [drawer.open, editing, form]);
-  const save = async (values: { name: string; baseUrl: string; apiKey?: string; enabled: boolean; models?: string[]; priceMultiplier?: number; mediaCapabilities?: ProviderRecord['mediaCapabilities'] }) => {
+  const save = async (values: { name: string; baseUrl: string; apiKey?: string; enabled: boolean; kind?: ProviderKind; defaultModel?: string; models?: string[]; priceMultiplier?: number; mediaCapabilities?: ProviderRecord['mediaCapabilities'] }) => {
     setSaving(true);
     try {
-      await api.saveProvider({ name: values.name, baseUrl: values.baseUrl, ...(values.apiKey ? { apiKey: values.apiKey } : {}), enabled: values.enabled, models: values.models ?? [], priceMultiplier: values.priceMultiplier ?? 1, mediaCapabilities: values.mediaCapabilities ?? ['image'] }, editing?.id);
+      const providerKindValue = values.kind ?? 'text';
+      await api.saveProvider({
+        name: values.name, baseUrl: values.baseUrl, ...(values.apiKey ? { apiKey: values.apiKey } : {}), enabled: values.enabled,
+        kind: providerKindValue,
+        ...(providerKindValue === 'text' ? {} : { defaultModel: String(values.defaultModel ?? '') }),
+        models: values.models ?? [], priceMultiplier: values.priceMultiplier ?? 1,
+        mediaCapabilities: providerKindValue === 'text' ? values.mediaCapabilities ?? ['image'] : [],
+      }, editing?.id);
       drawer.close(); onRefresh();
     } catch (reason) { onError(reason); }
     finally { setSaving(false); }
@@ -2228,22 +2245,29 @@ function ProvidersPanel({ data, onRefresh, onError }: { data: ProviderRecord[]; 
   };
   const columns: TableColumnsType<ProviderRecord> = [
     { title: tr('供应商'), dataIndex: 'name', key: 'name', render: (name: string, row) => <div className="table-identity"><span className="identity-icon"><ApiOutlined /></span><span><strong>{name}</strong><small>{row.baseUrl}</small></span></div> },
-    { title: tr('模型'), dataIndex: 'models', key: 'models', render: (values: string[]) => <div className="model-tags">{values.length ? values.slice(0, 3).map((value) => <Tag key={value}>{value}</Tag>) : <span className="muted">{tr('尚未登记')}</span>}{values.length > 3 && <span>+{values.length - 3}</span>}</div> },
+    { title: tr('类型'), dataIndex: 'kind', key: 'kind', render: (value?: ProviderKind) => <Tag>{value === 'video' ? tr('视频接口') : value === 'speech' ? tr('语音接口') : tr('文本接口')}</Tag> },
+    { title: tr('模型'), dataIndex: 'models', key: 'models', render: (values: string[], row) => {
+      const rest = values.filter((value) => value !== row.defaultModel);
+      const shown = rest.slice(0, row.defaultModel ? 2 : 3);
+      return <div className="model-tags">{row.defaultModel ? <Tag color="processing">{row.defaultModel}</Tag> : null}{shown.map((value) => <Tag key={value}>{value}</Tag>)}{!values.length ? <span className="muted">{tr('尚未登记')}</span> : null}{rest.length > shown.length && <span>+{rest.length - shown.length}</span>}</div>;
+    } },
     { title: tr('API 计价倍率'), dataIndex: 'priceMultiplier', key: 'priceMultiplier', align: 'right', render: (value?: number) => <span className="table-mono">× {value ?? 1}</span> },
     { title: tr('密钥'), dataIndex: 'apiKey', key: 'apiKey', render: (value: string) => value ? <span className="secret-mask">••••••••</span> : <span className="muted">{tr('未配置')}</span> },
     { title: tr('状态'), dataIndex: 'enabled', key: 'enabled', render: (enabled: boolean) => <StatusTag enabled={enabled} /> },
     { title: '', key: 'actions', align: 'right', render: (_, row) => <Space><Tooltip title={tr('编辑供应商')}><Button aria-label={`${tr('编辑')} ${row.name}`} size="small" icon={<EditOutlined />} onClick={() => drawer.edit(row.id)} /></Tooltip><Switch checked={row.enabled} aria-label={`${row.name} ${tr('启用状态')}`} onChange={(enabled) => void api.saveProvider({ ...row, enabled }, row.id).then(onRefresh).catch(onError)} /><Popconfirm title={`${tr('删除供应商')}“${row.name}”？`} okText={tr('删除')} cancelText={tr('取消')} onConfirm={() => void api.deleteProvider(row.id).then(onRefresh).catch(onError)}><Button aria-label={`${tr('删除')} ${row.name}`} danger size="small" icon={<DeleteOutlined />} /></Popconfirm></Space> },
   ];
-  return <div className="tab-panel"><PageToolbar count={data.length} noun="OPENAI-COMPATIBLE PROVIDERS" action={tr('新增供应商')} onCreate={() => drawer.edit()} />
-    {data.length ? <Table<ProviderRecord> rowKey="id" columns={columns} dataSource={data} pagination={{ pageSize: 8, showSizeChanger: false }} scroll={{ x: 760 }} className="data-table" /> : <EmptyTable title={tr('还没有AI供应商')} description={tr('添加 OpenAI 兼容 API，并登记可用的模型 ID。')} onCreate={() => drawer.edit()} action={tr('添加供应商')} />}
+  return <div className="tab-panel"><PageToolbar count={data.length} noun="MODEL PROVIDERS" action={tr('新增供应商')} onCreate={() => drawer.edit()} />
+    {data.length ? <Table<ProviderRecord> rowKey="id" columns={columns} dataSource={data} pagination={{ pageSize: 8, showSizeChanger: false }} scroll={{ x: 860 }} className="data-table" /> : <EmptyTable title={tr('还没有AI供应商')} description={tr('添加文本、视频或语音接口，并登记可用的模型 ID。')} onCreate={() => drawer.edit()} action={tr('添加供应商')} />}
     <Drawer title={<DrawerTitle label="MODEL PROVIDER" title={editing ? tr('编辑供应商') : tr('新增供应商')} />} width={560} open={drawer.open} onClose={drawer.close} destroyOnClose footer={<div className="drawer-footer"><Button onClick={drawer.close}>{tr('取消')}</Button><Button type="primary" loading={saving} onClick={() => form.submit()}>{tr('保存供应商')}</Button></div>}>
       <Form form={form} layout="vertical" requiredMark={false} onFinish={save}>
         <Form.Item name="name" label={tr('供应商名称')} rules={[{ required: true, message: tr('请输入供应商名称') }]}><Input placeholder={tr('例如：团队模型网关')} /></Form.Item>
+        <Form.Item name="kind" label={tr('接口类型')} extra={tr('文本接口用于对话与附件读取；视频、语音接口用于设置默认模型和对应工具。')}><Select options={[{ value: 'text', label: tr('文本接口') }, { value: 'video', label: tr('视频接口') }, { value: 'speech', label: tr('语音接口') }]} /></Form.Item>
         <Form.Item name="baseUrl" label="API Base URL" rules={[{ required: true, message: tr('请输入 Base URL') }, { type: 'url', message: tr('请输入有效 URL') }]}><Input placeholder="https://api.example.com/v1" /></Form.Item>
         <Form.Item name="apiKey" label="API Key" extra={editing ? tr('为安全起见密钥不会回显；留空表示保持现有密钥。') : tr('密钥由服务端保存，请勿分享控制台截图。')}><Input.Password autoComplete="new-password" placeholder={editing ? tr('留空以保持现有密钥') : tr('输入 API Key')} /></Form.Item>
         <Form.Item name="priceMultiplier" label={tr('API 计价倍率')} extra={tr('默认 1。该 API 的模型成本按基础模型单价乘以此倍率估算。')} rules={[{ required: true, message: tr('此字段为必填项') }]}><InputNumber min={0} precision={4} step={0.1} className="full-width" addonBefore="×" /></Form.Item>
-        <Form.Item name="mediaCapabilities" label={tr('附件读取能力')} extra={tr('仅表示该供应商的模型能直接读取用户发来的图片/音频/视频/文件；生图、生视频和语音合成按工具与语音策略单独配置，不受此处限制。')}><Select mode="multiple" virtual={false} allowClear placeholder={tr('选择供应商支持的附件读取能力')} options={[{ value: 'image', label: tr('图片') }, { value: 'audio', label: tr('音频') }, { value: 'video', label: tr('视频') }, { value: 'file', label: tr('文件') }]} /></Form.Item>
-        <Form.Item name="models" label={tr('可用模型')} extra={tr('输入模型 ID 后按 Enter 添加。')}><Select mode="tags" tokenSeparators={[',', '，', ' ']} placeholder="gpt-4o-mini" /></Form.Item>
+        {kind === 'text' && <Form.Item name="mediaCapabilities" label={tr('附件读取能力')} extra={tr('仅表示该供应商的模型能直接读取用户发来的图片/音频/视频/文件；生图、生视频和语音合成按工具与语音策略单独配置，不受此处限制。')}><Select mode="multiple" virtual={false} allowClear placeholder={tr('选择供应商支持的附件读取能力')} options={[{ value: 'image', label: tr('图片') }, { value: 'audio', label: tr('音频') }, { value: 'video', label: tr('视频') }, { value: 'file', label: tr('文件') }]} /></Form.Item>}
+        <Form.Item name="models" label={tr('可用模型')} extra={tr('输入模型 ID 后按 Enter 添加，也可先保存后自动获取。')}><Select mode="tags" tokenSeparators={[',', '，', ' ']} placeholder="gpt-4o-mini" /></Form.Item>
+        {kind !== 'text' && <Form.Item name="defaultModel" label={tr('默认模型')} extra={tr('从可用模型中选择；视频工具或语音策略未填模型时使用此默认值。')}><Select showSearch allowClear placeholder={tr('选择默认模型')} options={(models ?? []).map((model) => ({ value: model, label: model }))} /></Form.Item>}
         <div className="discover-row"><Button icon={<ReloadOutlined />} loading={discovering} disabled={!editing} onClick={() => void discoverModels()}>{tr('自动获取模型')}</Button><span>{editing ? tr('通过服务端安全请求供应商 /models') : tr('请先保存供应商，再获取模型列表')}</span></div>
         <Form.Item name="enabled" label={tr('启用状态')} valuePropName="checked"><Switch checkedChildren={tr('启用')} unCheckedChildren={tr('停用')} /></Form.Item>
       </Form>

@@ -461,6 +461,23 @@ describe('model prices and provider multipliers', () => {
     expect((await writeRequest(setup, '/providers/provider-1', { mediaCapabilities: ['unknown'] }, 'PATCH')).status).toBe(400);
   });
 
+  it('classifies providers and persists video or speech default models', async () => {
+    const setup = configuredApp();
+    const video = await writeRequest(setup, '/providers', {
+      name: 'Video', baseUrl: 'https://video.example', kind: 'video', models: ['H3-768P'], defaultModel: 'MiniMax-H3',
+    });
+    expect(video.status).toBe(201);
+    expect((await json(video)).data).toMatchObject({
+      kind: 'video', defaultModel: 'MiniMax-H3', models: ['H3-768P', 'MiniMax-H3'], mediaCapabilities: [],
+    });
+
+    const speech = await writeRequest(setup, '/providers', {
+      name: 'Speech', baseUrl: 'https://speech.example', kind: 'speech', models: ['s2.1-pro-free'], defaultModel: 's2.1-pro-free',
+    });
+    expect((await json(speech)).data).toMatchObject({ kind: 'speech', defaultModel: 's2.1-pro-free', mediaCapabilities: [] });
+    expect((await writeRequest(setup, '/providers', { name: 'Bad', baseUrl: 'https://bad.example', kind: 'image' })).status).toBe(400);
+  });
+
   it('matches enabled exact prices then snapshots, without selecting unrelated models', () => {
     expect(findModelPrice(MODEL_PRICE_PRESETS, 'gpt-4.1-mini')?.inputCostPerMillion).toBe(0.4);
     expect(findModelPrice(MODEL_PRICE_PRESETS, 'gpt-4.1-mini-2025-04-14')?.inputCostPerMillion).toBe(0.4);

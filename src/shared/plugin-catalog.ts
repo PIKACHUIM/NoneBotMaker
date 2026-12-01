@@ -1533,8 +1533,8 @@ const chatbotDefinition: PluginDefinition = {
       'Stores optional long-term memory for this conversation without sharing across conversations.',
     ], { group: contextGroup, default: false, scope: 'memory' }),
     text('voice_model', ['语音合成模型', 'Speech model'], [
-      '使用本会话供应商的语音合成接口；留空不开放 chat_tts。支持 OpenAI /audio/speech、Gemini TTS、MiniMax t2a_v2 与 Fish Audio /v1/tts（模型通过 model 请求头传递）。',
-      'Uses this conversation’s provider speech endpoint. Empty disables chat_tts. Supports OpenAI /audio/speech, Gemini TTS, MiniMax t2a_v2 and Fish Audio /v1/tts (the model travels in the model header).',
+      '使用本会话供应商的语音合成接口；支持 OpenAI /audio/speech、Gemini TTS、MiniMax t2a_v2 与 Fish Audio /v1/tts（模型通过 model 请求头传递）。留空时使用语音供应商的默认模型，没有默认模型则不开放 chat_tts。',
+      'Uses this conversation’s provider speech endpoint. Supports OpenAI /audio/speech, Gemini TTS, MiniMax t2a_v2 and Fish Audio /v1/tts (the model travels in the model header). Empty uses the speech provider’s default model; without one chat_tts stays disabled.',
     ], { group: voiceGroup, default: '', scope: 'voice' }),
     text('voice_protocol', ['语音接口协议', 'Speech protocol'], [
       'auto 根据模型名或 Fish Audio 接口地址识别；也可强制指定 openai、gemini、minimax 或 fish。',
