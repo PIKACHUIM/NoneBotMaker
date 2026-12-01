@@ -69,9 +69,15 @@ export async function replyToQQGroup(
     body: JSON.stringify({ msg_type: 0, content, ...(!active ? { msg_id: messageId } : {}), msg_seq: seq }),
     signal: AbortSignal.timeout(10_000),
   });
-  if (!response.ok) throw new Error('QQ group reply failed.');
-  const result = (await response.json()) as { err_code?: unknown; code?: unknown };
-  if ((typeof result.err_code === 'number' && result.err_code !== 0) || (typeof result.code === 'number' && result.code !== 0)) throw new Error('QQ message reply failed.');
+  if (!response.ok) {
+    const detail = await response.text().catch(() => '');
+    throw new Error(`QQ group reply failed (${response.status})${detail ? `: ${detail.slice(0, 200)}` : '.'}`);
+  }
+  const result = (await response.json()) as { err_code?: unknown; code?: unknown; message?: unknown; err_msg?: unknown };
+  if ((typeof result.err_code === 'number' && result.err_code !== 0) || (typeof result.code === 'number' && result.code !== 0)) {
+    const detail = typeof result.message === 'string' ? result.message : typeof result.err_msg === 'string' ? result.err_msg : '';
+    throw new Error(`QQ message reply failed (${String(result.err_code ?? result.code)})${detail ? `: ${detail.slice(0, 200)}` : '.'}`);
+  }
 }
 
 export interface QQOutboundMedia {
