@@ -490,6 +490,17 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
         try { await log('out', part, 'sent', { seq, ...(replyToMessageId ? { replyToMessageId } : {}) }); } catch { postSendLogFailed = true; }
       }
     }
+    // 视频失败发生在唤醒轮次时，被动回复窗口可能已过期；把提示留到用户下一次发言再发。
+    if (!message.isWake && state.silent !== true && (message.mentionsBot || kind === 'private') &&
+        typeof state.pendingVideoNotice === 'string' && state.pendingVideoNotice) {
+      const notice = state.pendingVideoNotice.slice(0, 500);
+      try {
+        await send(`视频生成失败：${notice}`);
+        delete state.pendingVideoNotice;
+        await withTimeout(dependencies.setState?.(key, state) ?? Promise.resolve(), 5_000, 'Video notice state write').catch(() => undefined);
+        await log('out', '', 'video_notice_delivered', { notice });
+      } catch { /* 保留提示，下一次用户发言时再试 */ }
+    }
     async function persistVideoJob(job: PendingVideoJob | null): Promise<boolean> {
       if (job) state.pendingVideoJob = job as unknown as JsonObject;
       else delete state.pendingVideoJob;
@@ -502,13 +513,27 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
     }
     async function abandonVideoJob(job: PendingVideoJob, errorText: string, notify: boolean): Promise<void> {
       await persistVideoJob(null);
+      const userText = /upstream video generation failed/i.test(errorText)
+        ? '视频上游生成失败（MiniMax 中转返回 upstream_video_failed），请检查中转额度或上游状态。'
+        : errorText;
       try {
         await log('out', '', 'video_failed', { model: job.model, providerId: job.providerId, resolution: job.resolution, duration: job.duration,
-          taskId: job.taskId, attempts: job.attempts, error: errorText });
+          taskId: job.taskId, attempts: job.attempts, error: errorText, userMessage: userText });
       } catch { /* best effort */ }
-      if (!notify) return;
-      try { await send(`视频生成失败：${errorText}`.slice(0, 500)); }
-      catch { /* A rate-limited notice is not worth failing the turn. */ }
+      if (!notify) {
+        state.pendingVideoNotice = userText.slice(0, 500);
+        try { await withTimeout(dependencies.setState?.(key, state) ?? Promise.resolve(), 5_000, 'Video notice state write'); }
+        catch { /* best effort */ }
+        return;
+      }
+      try { await send(`视频生成失败：${userText}`.slice(0, 500)); }
+      catch (error) {
+        state.pendingVideoNotice = userText.slice(0, 500);
+        try { await withTimeout(dependencies.setState?.(key, state) ?? Promise.resolve(), 5_000, 'Video notice state write'); }
+        catch { /* best effort */ }
+        try { await log('out', '', 'video_notice_failed', { taskId: job.taskId, error: error instanceof Error ? error.message : 'Video failure notice could not be sent.' }); }
+        catch { /* best effort */ }
+      }
     }
     async function retryVideoJob(job: PendingVideoJob, note: string, wakeDriven: boolean): Promise<void> {
       // Only scheduled wakes age the job; opportunistic polls during user turns are not retries.

@@ -1,8 +1,8 @@
 import { boundedText, safeFetch } from './network';
 
-export type WebSearchEngine = 'auto' | 'duckduckgo' | 'baidu' | 'bing' | 'bing_news' | 'brave' | 'tavily' | 'serper' | 'google' | 'google_news' | 'searxng';
+export type WebSearchEngine = 'auto' | 'duckduckgo' | 'baidu' | 'bing' | 'bing_news' | 'news_feed' | 'brave' | 'tavily' | 'serper' | 'google' | 'google_news' | 'searxng';
 
-export const SEARCH_ENGINES: WebSearchEngine[] = ['auto', 'duckduckgo', 'baidu', 'bing', 'bing_news', 'brave', 'tavily', 'serper', 'google', 'google_news', 'searxng'];
+export const SEARCH_ENGINES: WebSearchEngine[] = ['auto', 'duckduckgo', 'baidu', 'bing', 'bing_news', 'news_feed', 'brave', 'tavily', 'serper', 'google', 'google_news', 'searxng'];
 export const KEYED_SEARCH_ENGINES: WebSearchEngine[] = ['brave', 'tavily', 'serper', 'google', 'bing'];
 
 export interface WebSearchResult {
@@ -212,9 +212,29 @@ async function bing(query: string, limit: number, fetchImpl: typeof fetch): Prom
 /** Google News RSS 对“今日新闻”这类实时查询明显优于网页搜索，且不需要 API Key。 */
 async function googleNews(query: string, limit: number, fetchImpl: typeof fetch): Promise<WebSearchResult[]> {
   const chinese = /[\u3400-\u9fff]/.test(query);
-  const endpoint = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=${chinese ? 'zh-CN' : 'en-US'}&gl=${chinese ? 'CN' : 'US'}&ceid=${chinese ? 'CN:zh-Hans' : 'US:en'}`;
-  const response = await safeFetch(endpoint, { headers: { ...BROWSER_HEADERS, accept: 'application/rss+xml,application/xml;q=0.9,*/*;q=0.8' } }, fetchImpl);
-  return parseBingRss(await boundedText(response, 2 * 1024 * 1024), limit);
+  // Google 会对单个 Cloudflare 出口偶发 503；换地区重试一次通常即可恢复。
+  const locales: Array<[string, string, string]> = chinese
+    ? [['zh-CN', 'CN', 'CN:zh-Hans'], ['en-US', 'US', 'US:en']]
+    : [['en-US', 'US', 'US:en'], ['zh-CN', 'CN', 'CN:zh-Hans']];
+  let lastError: unknown;
+  for (const [hl, gl, ceid] of locales) {
+    const endpoint = `https://news.google.com/rss/search?q=${encodeURIComponent(query)}&hl=${hl}&gl=${gl}&ceid=${ceid}`;
+    try {
+      const response = await safeFetch(endpoint, {
+        headers: {
+          ...BROWSER_HEADERS,
+          accept: 'application/rss+xml,application/xml;q=0.9,*/*;q=0.8',
+          'accept-language': `${hl},en;q=0.8`,
+        },
+      }, fetchImpl, 3_500);
+      const results = parseBingRss(await boundedText(response, 2 * 1024 * 1024), limit);
+      if (results.length) return results;
+    } catch (error) {
+      lastError = error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  throw lastError instanceof Error ? lastError : new Error('Google News returned no results.');
 }
 
 /** Bing News 的 RSS 出口稳定，且不像网页搜索那样混入门户首页；作为 Google News 的兜底。 */
@@ -223,6 +243,28 @@ async function bingNews(query: string, limit: number, fetchImpl: typeof fetch): 
   const endpoint = `https://www.bing.com/news/search?q=${encodeURIComponent(query)}&format=rss&mkt=${market}`;
   const response = await safeFetch(endpoint, { headers: { ...BROWSER_HEADERS, accept: 'application/rss+xml,application/xml;q=0.9,*/*;q=0.8' } }, fetchImpl);
   return parseBingRss(await boundedText(response, 1024 * 1024), limit);
+}
+
+/** 国内新闻站 RSS：Google News 被 Cloudflare 出口偶发 503 时，至少还能拿到当天头条。 */
+const NEWS_FEEDS = [
+  'https://www.chinanews.com.cn/rss/scroll-news.xml',
+  'https://www.chinanews.com.cn/rss/china.xml',
+  'https://www.chinanews.com.cn/rss/world.xml',
+];
+// 只保留科技、社会、经济、文化类条目，避免通用新闻源把政治/选举类标题带进群聊。
+const POLITICAL_NEWS = /国台办|九合一|选举|习近平|中共中央|全国人大|政协|外交部|国防部|台独|港独|疆独|藏独|六四|法轮|达赖|蔡英文|赖清德|普京|特朗普|白宫|克里姆林宫/i;
+
+async function newsFeed(_query: string, limit: number, fetchImpl: typeof fetch): Promise<WebSearchResult[]> {
+  const results: WebSearchResult[] = [];
+  for (const feed of NEWS_FEEDS) {
+    try {
+      const response = await safeFetch(feed, { headers: { ...BROWSER_HEADERS, accept: 'application/rss+xml,application/xml;q=0.9,*/*;q=0.8' } }, fetchImpl, 4_000);
+      results.push(...parseBingRss(await boundedText(response, 1024 * 1024), limit).filter((item) => !POLITICAL_NEWS.test(item.title)));
+    } catch { /* try the next feed */ }
+    if (results.length >= limit) break;
+  }
+  if (!results.length) throw new Error('News feeds returned no results.');
+  return dedupe(results, limit);
 }
 
 /** News intent is common in chat; route it to a news index instead of ad-heavy web search. */
@@ -340,7 +382,8 @@ function runEngine(
               : engine === 'google' ? google(query, limit, apiKey, cx, fetchImpl)
                 : engine === 'google_news' ? googleNews(query, limit, fetchImpl)
                   : engine === 'bing_news' ? bingNews(query, limit, fetchImpl)
-                    : searxng(query, limit, baseUrl || undefined, apiKey, fetchImpl);
+                    : engine === 'news_feed' ? newsFeed(query, limit, fetchImpl)
+                      : searxng(query, limit, baseUrl || undefined, apiKey, fetchImpl);
 }
 
 /** 并发尝试引擎；新闻查询先给新闻源一个优先窗口，避免被较快的通用网页搜索抢占。 */
@@ -430,11 +473,11 @@ export async function webSearch(
   if (selected === 'auto') {
     const news = isNewsQuery(text);
     const order: WebSearchEngine[] = news
-      ? ['google_news', 'bing_news', 'duckduckgo', 'baidu']
+      ? ['google_news', 'news_feed', 'duckduckgo', 'baidu']
       : ['duckduckgo', 'baidu', 'bing'];
     const budgetMs = typeof options.budgetMs === 'number' && Number.isFinite(options.budgetMs) && options.budgetMs >= 100 && options.budgetMs <= 60_000
       ? Math.trunc(options.budgetMs) : AUTO_SEARCH_BUDGET_MS;
-    return autoSearch(order, text, limit, apiKey, baseUrl, cx, fetchImpl, budgetMs, news ? 2 : 0);
+    return autoSearch(order, text, limit, apiKey, baseUrl, cx, fetchImpl, budgetMs, news ? 1 : 0);
   }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ENGINE_TIMEOUT_MS + 2_000);

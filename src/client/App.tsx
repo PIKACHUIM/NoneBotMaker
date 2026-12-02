@@ -2683,6 +2683,7 @@ const WEEKDAY_OPTIONS = ['周日', '周一', '周二', '周三', '周四', '周�
 const SEARCH_ENGINE_OPTIONS = [
   { value: 'auto', label: '自动（新闻走 Google News，其余 DuckDuckGo / 百度 / Bing）' },
   { value: 'google_news', label: 'Google 新闻 RSS（免费，适合今日新闻）' },
+  { value: 'news_feed', label: '国内新闻 RSS（中新网，Google 新闻失败时兜底）' },
   { value: 'duckduckgo', label: 'DuckDuckGo（免费）' },
   { value: 'baidu', label: '百度（免费）' },
   { value: 'bing', label: 'Bing（有 API Key 时走官方 API）' },

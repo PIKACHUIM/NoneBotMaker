@@ -218,18 +218,28 @@ export async function createMiniMaxV2Task(
   const candidates = [request.model, ...provider.models.filter((model) => model !== request.model && /h3|hailuo|minimax|video/i.test(model))].slice(0, 4);
   const failures: string[] = [];
   for (const model of candidates) {
+    const resolution = /2k/i.test(model) ? '2K' : minimaxV2Resolution(request.resolution);
+    const createTask = () => safeFetch(minimaxV2Endpoint(provider.baseUrl, 'video_generation'), {
+      method: 'POST',
+      headers: { authorization: `Bearer ${provider.apiKey}`, 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({
+        model,
+        content: [{ type: 'text', text: request.prompt }],
+        duration: seconds,
+        resolution,
+        ratio: '16:9',
+      }),
+    }, fetchImpl, 20_000).then((response) => requestJson(response, 'Video provider'));
     try {
-      const created = await requestJson(await safeFetch(minimaxV2Endpoint(provider.baseUrl, 'video_generation'), {
-        method: 'POST',
-        headers: { authorization: `Bearer ${provider.apiKey}`, 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({
-          model,
-          content: [{ type: 'text', text: request.prompt }],
-          duration: seconds,
-          resolution: minimaxV2Resolution(request.resolution),
-          ratio: '16:9',
-        }),
-      }, fetchImpl, 20_000), 'Video provider');
+      let created: Record<string, unknown>;
+      try {
+        created = await createTask();
+      } catch (error) {
+        // 中转偶发 502/503/504 时重试一次，避免把可恢复的上游抖动直接报成失败。
+        if (!/Remote request failed \((?:502|503|504)\)/i.test(error instanceof Error ? error.message : String(error))) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 1_000));
+        created = await createTask();
+      }
       const statusError = remoteStatusError(created);
       if (statusError) throw new Error(statusError);
       const providerError = deepString(created, 'error', 'message');
@@ -239,7 +249,7 @@ export async function createMiniMaxV2Task(
       return { taskId, model, protocol: 'minimax-v2' };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (!modelRoutingFailure(message)) throw error;
+      if (!modelRoutingFailure(message)) throw new Error(`${model} (${resolution}): ${message}`);
       failures.push(`${model}: ${message}`);
     }
   }
