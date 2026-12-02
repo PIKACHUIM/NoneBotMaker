@@ -43,7 +43,7 @@ interface PendingVideoJob {
 }
 /** Wakes scheduled for this reason only poll the provider; they must never start a model turn. */
 const VIDEO_JOB_WAKE_REASON = '视频生成任务轮询';
-const VIDEO_JOB_WAKE_DELAY_SECONDS = 60;
+const VIDEO_JOB_WAKE_DELAY_SECONDS = 45;
 const VIDEO_JOB_MAX_ATTEMPTS = 40;
 const VIDEO_JOB_TTL_MS = 45 * 60_000;
 /** 部署探针：出现在 received 日志里，用于确认线上实际运行的代码版本。 */

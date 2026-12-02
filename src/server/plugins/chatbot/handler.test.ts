@@ -635,7 +635,7 @@ describe('createChatbotHandler', () => {
     const handler = createChatbotHandler(deps);
     await handler(account, message());
     expect(sendMedia).not.toHaveBeenCalled();
-    expect(scheduleWake).toHaveBeenCalledWith(account, expect.any(Object), 60, '视频生成任务轮询');
+    expect(scheduleWake).toHaveBeenCalledWith(account, expect.any(Object), 45, '视频生成任务轮询');
     expect(state.pendingVideoJob).toMatchObject({ taskId: 'v2-async', attempts: 0, cost: 0.4 });
     expect(writtenLogs.mock.calls.flatMap(([logs]) => logs).some((item) => item.status === 'video_queued')).toBe(true);
 

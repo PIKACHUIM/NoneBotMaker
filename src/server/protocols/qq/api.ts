@@ -113,19 +113,27 @@ export async function sendQQMedia(
     body: JSON.stringify({ file_type: fileType, srv_send_msg: false, file_data: btoa(binary), file_name: media.filename }),
     signal: AbortSignal.timeout(30_000),
   });
-  if (!uploaded.ok) throw new Error('QQ media upload failed.');
-  const file = await uploaded.json() as { file_info?: unknown; err_code?: unknown; code?: unknown };
+  if (!uploaded.ok) throw new Error(`QQ media upload failed (${uploaded.status}): ${(await uploaded.text().catch(() => '')).slice(0, 300)}`);
+  const fileText = await uploaded.text();
+  let file: { file_info?: unknown; err_code?: unknown; code?: unknown };
+  try { file = JSON.parse(fileText) as { file_info?: unknown; err_code?: unknown; code?: unknown }; }
+  catch { throw new Error(`QQ media upload response is invalid: ${fileText.slice(0, 300)}`); }
   if ((typeof file.err_code === 'number' && file.err_code !== 0) || (typeof file.code === 'number' && file.code !== 0) || typeof file.file_info !== 'string' || !file.file_info || file.file_info.length > 8192) {
-    throw new Error('QQ media upload response is invalid.');
+    throw new Error(`QQ media upload response is invalid: ${fileText.slice(0, 300)}`);
   }
   const response = await fetchImpl(`${base}/messages`, {
     method: 'POST', headers,
     body: JSON.stringify({ msg_type: 7, content: ' ', media: { file_info: file.file_info }, ...(!active ? { msg_id: messageId } : {}), msg_seq: options.seq }),
     signal: AbortSignal.timeout(10_000),
   });
-  if (!response.ok) throw new Error('QQ media message send failed.');
-  const result = await response.json() as { err_code?: unknown; code?: unknown };
-  if ((typeof result.err_code === 'number' && result.err_code !== 0) || (typeof result.code === 'number' && result.code !== 0)) throw new Error('QQ media message send failed.');
+  if (!response.ok) throw new Error(`QQ media message send failed (${response.status}): ${(await response.text().catch(() => '')).slice(0, 300)}`);
+  const resultText = await response.text();
+  let result: { err_code?: unknown; code?: unknown };
+  try { result = JSON.parse(resultText) as { err_code?: unknown; code?: unknown }; }
+  catch { throw new Error(`QQ media message send returned invalid data: ${resultText.slice(0, 300)}`); }
+  if ((typeof result.err_code === 'number' && result.err_code !== 0) || (typeof result.code === 'number' && result.code !== 0)) {
+    throw new Error(`QQ media message send failed: ${resultText.slice(0, 300)}`);
+  }
 }
 
 export function replyToQQMessage(
