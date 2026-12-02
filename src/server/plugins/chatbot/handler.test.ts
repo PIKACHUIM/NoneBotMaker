@@ -635,19 +635,21 @@ describe('createChatbotHandler', () => {
     const handler = createChatbotHandler(deps);
     await handler(account, message());
     expect(sendMedia).not.toHaveBeenCalled();
-    expect(scheduleWake).toHaveBeenCalledWith(account, expect.any(Object), 45, '视频生成任务轮询');
+    expect(scheduleWake).toHaveBeenCalledWith(account, expect.any(Object), 15, '视频生成任务轮询');
     expect(state.pendingVideoJob).toMatchObject({ taskId: 'v2-async', attempts: 0, cost: 0.4 });
     expect(writtenLogs.mock.calls.flatMap(([logs]) => logs).some((item) => item.status === 'video_queued')).toBe(true);
 
     // The wake is a system event: it still polls even though the original sender is no longer whitelisted.
-    await handler(account, message({ id: 'wake-1', eventId: 'wake:video', userId: 'stranger', isWake: true, wakeReason: '视频生成任务轮询', text: '视频生成任务轮询' }));
+    await handler(account, message({ eventId: 'wake:video', userId: 'stranger', isWake: true, wakeReason: '视频生成任务轮询', text: '视频生成任务轮询' }));
     expect(sendMedia).not.toHaveBeenCalled();
     expect(scheduleWake).toHaveBeenCalledTimes(2);
     expect(state.pendingVideoJob).toMatchObject({ taskId: 'v2-async', attempts: 1 });
 
-    await handler(account, message({ id: 'wake-2', eventId: 'wake:video-2', isWake: true, wakeReason: '视频生成任务轮询', text: '视频生成任务轮询' }));
+    await handler(account, message({ eventId: 'wake:video-2', isWake: true, wakeReason: '视频生成任务轮询', text: '视频生成任务轮询' }));
     expect(sendMedia).toHaveBeenCalledOnce();
     expect(sendMedia.mock.calls[0][3]).toMatchObject({ type: 'video', contentType: 'video/mp4', bytes: videoBytes });
+    // QQ dedupes by (msg_id, msg_seq): the text reply used 1, so the wake video must use 2.
+    expect(sendMedia.mock.calls[0][4]).toMatchObject({ seq: 2 });
     expect(deps.recordGroupCost).toHaveBeenCalledWith(expect.any(Object), 0.4, 1_000);
     expect(state.pendingVideoJob).toBeUndefined();
     expect(chatRounds).toBe(2);

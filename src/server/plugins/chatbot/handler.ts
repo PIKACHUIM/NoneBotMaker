@@ -43,11 +43,12 @@ interface PendingVideoJob {
 }
 /** Wakes scheduled for this reason only poll the provider; they must never start a model turn. */
 const VIDEO_JOB_WAKE_REASON = '视频生成任务轮询';
-const VIDEO_JOB_WAKE_DELAY_SECONDS = 45;
-const VIDEO_JOB_MAX_ATTEMPTS = 40;
+// QQ 被动回复的 msg_id 约 5 分钟过期；更密的轮询能让视频尽早发现完成并发出。
+const VIDEO_JOB_WAKE_DELAY_SECONDS = 15;
+const VIDEO_JOB_MAX_ATTEMPTS = 120;
 const VIDEO_JOB_TTL_MS = 45 * 60_000;
 /** 部署探针：出现在 received 日志里，用于确认线上实际运行的代码版本。 */
-const HANDLER_REVISION = '2026-12-02-r3';
+const HANDLER_REVISION = '2026-12-02-r4';
 export interface ChatbotHandlerDependencies {
   findGroup(accountId: string, externalId: string, conversationType?: ConversationType): Promise<GroupRecord | null>;
   findProvider(providerId: string): Promise<ProviderRecord | null>;
@@ -425,7 +426,18 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
     let approvalIntent: { id: string; decidedBy: string } | undefined;
     let approvedResult: ApprovedToolResult | undefined;
     let approvedContext: ChatMessage[] = [];
-    let seq = 0;
+    // QQ 以 (msg_id, msg_seq) 去重：同一轮对话的文本回复和后续唤醒视频必须共用递增序号。
+    const storedSeqs = state.messageSeqs && typeof state.messageSeqs === 'object' && !Array.isArray(state.messageSeqs)
+      ? state.messageSeqs as Record<string, unknown> : {};
+    let seq = typeof storedSeqs[message.id] === 'number' && Number.isFinite(storedSeqs[message.id]) ? storedSeqs[message.id] as number : 0;
+    async function nextSeq(): Promise<number> {
+      seq = seq + 1;
+      const current = state.messageSeqs && typeof state.messageSeqs === 'object' && !Array.isArray(state.messageSeqs)
+        ? state.messageSeqs as Record<string, unknown> : {};
+      const kept = Object.entries(current).filter(([id]) => id !== message.id).slice(-7);
+      state.messageSeqs = { ...Object.fromEntries(kept), [message.id]: seq } as unknown as JsonObject;
+      return seq;
+    }
     let sentCount = 0;
     let toolSendSucceeded = false;
     let postSendLogFailed = false;
@@ -484,7 +496,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
       const parts = splitMessage(text, Math.trunc(configNumber(config, 'bridge_max_message_chars', 500, 100, 4000)));
       if (!(await (dependencies.reserveOutbound ?? reserveOutbound)(key, parts.length, now(), Math.trunc(configNumber(config, 'bridge_max_messages_per_minute', 6, 1, 60))))) throw new Error('Outbound message rate limit reached.');
       for (const part of parts) {
-        seq += 1;
+        seq = await nextSeq();
         await dependencies.sendReply(account, message.groupId, targetMessageId, part, { seq, conversationType: kind, ...(message.replyToken ? { replyToken: message.replyToken } : {}), ...(message.isWake ? { proactive: true } : {}) });
         sentCount += 1;
         try { await log('out', part, 'sent', { seq, ...(replyToMessageId ? { replyToMessageId } : {}) }); } catch { postSendLogFailed = true; }
@@ -495,7 +507,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
         typeof state.pendingVideoNotice === 'string' && state.pendingVideoNotice) {
       const notice = state.pendingVideoNotice.slice(0, 500);
       try {
-        await send(`视频生成失败：${notice}`);
+        await send(notice);
         delete state.pendingVideoNotice;
         await withTimeout(dependencies.setState?.(key, state) ?? Promise.resolve(), 5_000, 'Video notice state write').catch(() => undefined);
         await log('out', '', 'video_notice_delivered', { notice });
@@ -521,14 +533,14 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
           taskId: job.taskId, attempts: job.attempts, error: errorText, userMessage: userText });
       } catch { /* best effort */ }
       if (!notify) {
-        state.pendingVideoNotice = userText.slice(0, 500);
+        state.pendingVideoNotice = `视频生成失败：${userText}`.slice(0, 500);
         try { await withTimeout(dependencies.setState?.(key, state) ?? Promise.resolve(), 5_000, 'Video notice state write'); }
         catch { /* best effort */ }
         return;
       }
       try { await send(`视频生成失败：${userText}`.slice(0, 500)); }
       catch (error) {
-        state.pendingVideoNotice = userText.slice(0, 500);
+        state.pendingVideoNotice = `视频生成失败：${userText}`.slice(0, 500);
         try { await withTimeout(dependencies.setState?.(key, state) ?? Promise.resolve(), 5_000, 'Video notice state write'); }
         catch { /* best effort */ }
         try { await log('out', '', 'video_notice_failed', { taskId: job.taskId, error: error instanceof Error ? error.message : 'Video failure notice could not be sent.' }); }
@@ -600,7 +612,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
       await persistVideoJob(null);
       try {
         if (!(await (dependencies.reserveOutbound ?? reserveOutbound)(key, 1, now(), Math.trunc(configNumber(config, 'bridge_max_messages_per_minute', 6, 1, 60))))) throw new Error('Outbound message rate limit reached.');
-        seq += 1;
+        seq = await nextSeq();
         await dependencies.sendMedia!(account, message.groupId, message.id,
           { type: 'video', bytes, contentType: 'video/mp4', filename: 'generated.mp4' },
           { seq, conversationType: kind, ...(message.replyToken ? { replyToken: message.replyToken } : {}) });
@@ -609,6 +621,10 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
         catch { postSendLogFailed = true; }
       } catch (error) {
         try { await log('out', '', 'video_send_failed', { model: job.model, error: error instanceof Error ? error.message : 'Video send failed.' }); }
+        catch { /* best effort */ }
+        // 视频已生成但媒体消息被拒时，把说明留到用户下一次发言，避免整轮静默。
+        state.pendingVideoNotice = '视频已生成，但发送到群里失败（QQ 拒绝了媒体消息），请再发一次生成请求。';
+        try { await withTimeout(dependencies.setState?.(key, state) ?? Promise.resolve(), 5_000, 'Video notice state write'); }
         catch { /* best effort */ }
       }
     }
@@ -653,7 +669,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
           await log('out', '', 'image_completed', { model: imageModel, providerId, sizeTier, size: imageSize, cost: result.cost, usage: result.usage,
             pricingSource: result.pricingSource, estimated: result.estimated, priceId: result.priceId });
           if (!(await (dependencies.reserveOutbound ?? reserveOutbound)(key, 1, now(), Math.trunc(configNumber(config, 'bridge_max_messages_per_minute', 6, 1, 60))))) throw new Error('Outbound message rate limit reached after image generation.');
-          seq += 1;
+          seq = await nextSeq();
           await dependencies.sendMedia!(account, message.groupId, message.id,
             { type: 'image', bytes: result.bytes, contentType: result.contentType, filename: result.filename }, { seq, conversationType: kind, ...(message.replyToken ? { replyToken: message.replyToken } : {}) });
           sentCount += 1; toolSendSucceeded = true;
@@ -680,9 +696,10 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
       const videoPrice = await dependencies.findPrice?.(resolvedVideoModel);
       const configuredResolution = configString(mediaConfig, 'media_video_resolution', configString(record.config, 'resolution', '768P'));
       const resolution: VideoResolution = configuredResolution === '1080P' ? '1080P' : '768P';
-      const duration = Math.trunc(configNumber(mediaConfig, 'media_video_duration', configNumber(record.config, 'duration', 6, 1, 30), 1, 30));
-      const entry = tool('chat_generate_video', `为当前已授权的会话生成并发送一段视频（${resolution}，${duration} 秒）；该调用会按配置的每秒单价产生费用，可能需要数分钟。`,
-        { prompt: { type: 'string', minLength: 1, maxLength: 4096 } }, ['prompt'], async (args) => {
+      const configuredDuration = Math.trunc(configNumber(mediaConfig, 'media_video_duration', configNumber(record.config, 'duration', 6, 1, 30), 1, 30));
+      const entry = tool('chat_generate_video', `为当前已授权的会话生成并发送一段视频（${resolution}，4–15 秒，默认 ${configuredDuration} 秒）；该调用会按配置的每秒单价产生费用，可能需要数分钟。`,
+        { prompt: { type: 'string', minLength: 1, maxLength: 4096 }, duration: { type: 'integer', minimum: 4, maximum: 15 } }, ['prompt'], async (args) => {
+          const duration = Math.min(15, Math.max(4, Math.trunc(typeof args.duration === 'number' ? args.duration : configuredDuration)));
           if (!(await dependencies.isWithinCostLimits(billingGroup, now()))) throw new Error('Video generation budget has been reached.');
           const request: VideoGenerationRequest = {
             model: resolvedVideoModel, prompt: String(args.prompt), duration, resolution,
@@ -734,7 +751,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
             cost: result.cost, pricingSource: result.pricingSource, estimated: result.estimated, priceId: result.priceId,
             media: { type: 'video', contentType: result.contentType, size: result.bytes.byteLength } });
           if (!(await (dependencies.reserveOutbound ?? reserveOutbound)(key, 1, now(), Math.trunc(configNumber(config, 'bridge_max_messages_per_minute', 6, 1, 60))))) throw new Error('Outbound message rate limit reached after video generation.');
-          seq += 1;
+          seq = await nextSeq();
           await dependencies.sendMedia!(account, message.groupId, message.id,
             { type: 'video', bytes: result.bytes, contentType: result.contentType, filename: result.filename }, { seq, conversationType: kind, ...(message.replyToken ? { replyToken: message.replyToken } : {}) });
           sentCount += 1; toolSendSucceeded = true;
@@ -1412,7 +1429,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
           const meme = await memeLibrary.get(account.account.id, key, String(args.name));
           if (!meme) throw new Error('Approved meme was not found in this conversation.');
           if (!(await (dependencies.reserveOutbound ?? reserveOutbound)(key, 1, now(), Math.trunc(configNumber(config, 'bridge_max_messages_per_minute', 6, 1, 60))))) throw new Error('Outbound message rate limit reached.');
-          seq += 1;
+          seq = await nextSeq();
           const extension = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' }[meme.contentType];
           await dependencies.sendMedia!(account, message.groupId, message.id, { type: 'image', bytes: meme.bytes, contentType: meme.contentType, filename: `meme.${extension}` }, { seq, conversationType: kind, ...(message.replyToken ? { replyToken: message.replyToken } : {}) });
           sentCount += 1;
@@ -1439,7 +1456,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
           if (!asset) throw new Error('Voice asset was not found in this account.');
           assertVoiceSendCapacity();
           if (!(await (dependencies.reserveOutbound ?? reserveOutbound)(key, 1, now(), Math.trunc(configNumber(config, 'bridge_max_messages_per_minute', 6, 1, 60))))) throw new Error('Outbound message rate limit reached.');
-          seq += 1;
+          seq = await nextSeq();
           const filename = asset.contentType === 'audio/mpeg' ? 'voice.mp3' : 'voice.wav';
           await dependencies.sendMedia!(account, message.groupId, message.id, { type: 'audio', bytes: asset.bytes, contentType: asset.contentType, filename }, { seq, conversationType: kind, ...(message.replyToken ? { replyToken: message.replyToken } : {}) });
           sentCount += 1; toolSendSucceeded = true;
@@ -1476,7 +1493,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
         if (!allowedTypes[type].includes(contentType)) { await response.body?.cancel(); throw new Error('Outbound media content type is not allowed.'); }
         const bytes = await boundedBytes(response, Math.min(5 * 1024 * 1024, configNumber(config, 'bridge_max_media_bytes', 5 * 1024 * 1024, 1024, 32 * 1024 * 1024)));
         if (!(await (dependencies.reserveOutbound ?? reserveOutbound)(key, 1, now(), Math.trunc(configNumber(config, 'bridge_max_messages_per_minute', 6, 1, 60))))) throw new Error('Outbound message rate limit reached.');
-        seq += 1;
+        seq = await nextSeq();
         await dependencies.sendMedia!(account, message.groupId, message.id, { type, bytes, contentType, filename: `attachment.${contentType.split('/')[1].replace('jpeg', 'jpg').replace('plain', 'txt')}` }, { seq, conversationType: kind, ...(message.replyToken ? { replyToken: message.replyToken } : {}) });
         sentCount += 1;
         toolSendSucceeded = true;
@@ -1512,7 +1529,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
             await dependencies.recordGroupCost(group, amount, now());
             await log('out', '', 'speech_completed', { model: speech.model, requestedModel: voiceModel, providerId: speechProvider.id, protocol: configString(config, 'voice_protocol', 'auto'), priceId: speechPrice.id, usage: { unit: 'characters', inputCharacters: speech.inputCharacters }, cost: amount, media: { type: 'audio', contentType: speech.contentType, size: speech.bytes.byteLength } });
             if (!(await (dependencies.reserveOutbound ?? reserveOutbound)(key, 1, now(), Math.trunc(configNumber(config, 'bridge_max_messages_per_minute', 6, 1, 60))))) throw new Error('Outbound message rate limit reached.');
-            seq += 1;
+            seq = await nextSeq();
             await dependencies.sendMedia!(account, message.groupId, message.id, { type: 'audio', bytes: speech.bytes, contentType: speech.contentType, filename: speech.filename }, { seq, conversationType: kind, ...(message.replyToken ? { replyToken: message.replyToken } : {}) });
             sentCount += 1;
             toolSendSucceeded = true;
@@ -1695,6 +1712,11 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
       }
       if (!sentCount) throw error;
     } finally {
+      // 同一 msg_id 的唤醒轮次必须接着上一轮继续编号，否则 QQ 会按 msg_seq 去重。
+      if (!message.isWake && state.messageSeqs !== undefined && dependencies.setState) {
+        try { await withTimeout(dependencies.setState(key, state), 5_000, 'Message sequence persist'); }
+        catch { /* best effort */ }
+      }
       try {
         if (waitContinuation) {
           if (!dependencies.setState) throw new Error('Persistent chat_wait state is unavailable.');
