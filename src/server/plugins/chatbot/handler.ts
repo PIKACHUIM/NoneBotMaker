@@ -620,7 +620,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
         try { await log('out', '[生成视频]', 'sent', { seq, media: { type: 'video', contentType: 'video/mp4', size: bytes.byteLength } }); }
         catch { postSendLogFailed = true; }
       } catch (error) {
-        try { await log('out', '', 'video_send_failed', { model: job.model, error: error instanceof Error ? error.message : 'Video send failed.' }); }
+        try { await log('out', '', 'video_send_failed', { model: job.model, seq, error: error instanceof Error ? error.message : 'Video send failed.' }); }
         catch { /* best effort */ }
         // 视频已生成但媒体消息被拒时，把说明留到用户下一次发言，避免整轮静默。
         state.pendingVideoNotice = '视频已生成，但发送到群里失败（QQ 拒绝了媒体消息），请再发一次生成请求。';
