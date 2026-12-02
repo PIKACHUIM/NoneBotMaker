@@ -118,6 +118,43 @@ describe('video generation', () => {
     expect(tried).toEqual(['MiniMax-H3', 'H3-768P']);
   });
 
+  it('prefers the official MiniMax-H3 id when the configured id is a relay alias', async () => {
+    const tried: string[] = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('cloudflare-dns.com')) return dns();
+      if (url === 'https://video.example/v2/video_generation') {
+        const body = JSON.parse(String(init?.body)) as { model: string };
+        tried.push(body.model);
+        return json({ task_id: 'official-1' });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+    const task = await createMiniMaxV2Task({ ...provider, baseUrl: 'https://video.example/v1', models: ['H3-768P', 'MiniMax-H3'] },
+      { ...request, model: 'H3-768P', protocol: 'minimax-v2' }, fetchImpl);
+    expect(task).toEqual({ taskId: 'official-1', model: 'MiniMax-H3', protocol: 'minimax-v2' });
+    expect(tried).toEqual(['MiniMax-H3']);
+  });
+
+  it('retries the resolution the relay demands for the chosen V2 model', async () => {
+    const resolutions: string[] = [];
+    const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('cloudflare-dns.com')) return dns();
+      if (url === 'https://video.example/v2/video_generation') {
+        const body = JSON.parse(String(init?.body)) as { resolution: string };
+        resolutions.push(body.resolution);
+        if (body.resolution !== '768P') return Response.json({ error: { message: 'resolution: MiniMax-H3 requires 768P' } }, { status: 400 });
+        return json({ task_id: 'resolution-1' });
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    });
+    const task = await createMiniMaxV2Task({ ...provider, baseUrl: 'https://video.example/v1', models: ['MiniMax-H3'] },
+      { ...request, protocol: 'minimax-v2', resolution: '1080P' }, fetchImpl);
+    expect(task).toEqual({ taskId: 'resolution-1', model: 'MiniMax-H3', protocol: 'minimax-v2' });
+    expect(resolutions).toEqual(['2K', '768P']);
+  });
+
   it('reports a failed MiniMax V2 task without downloading anything', async () => {
     const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);

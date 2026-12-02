@@ -202,7 +202,7 @@ async function downloadMiniMaxV2Content(provider: ProviderRecord, taskId: string
 
 /** 中转按分组路由模型：配置的 id 未开通时，同一供应商的兄弟 id 往往仍然可用。 */
 function modelRoutingFailure(message: string): boolean {
-  return /not supported by any configured account|no available (?:channel|account)|model[^,;]{0,80}(?:not found|not supported|unsupported)/i.test(message);
+  return /not supported by any configured account|no available (?:channel|account)|model[^,;]{0,80}(?:not found|not supported|unsupported)|upstream_video_failed|upstream video generation failed/i.test(message);
 }
 
 /** Creates a MiniMax V2 task and returns immediately so the caller can poll later. */
@@ -215,10 +215,17 @@ export async function createMiniMaxV2Task(
   if (!provider.models.includes(request.model)) throw new Error('Video model is not configured for this provider.');
   const minimum = /H3-(?:Max|Max-Turbo)/i.test(request.model) ? 5 : 4;
   const seconds = Math.min(15, Math.max(minimum, request.duration));
-  const candidates = [request.model, ...provider.models.filter((model) => model !== request.model && /h3|hailuo|minimax|video/i.test(model))].slice(0, 4);
+  // 中转对 H3-768P / minimax-h3-2K 之类的别名经常返回 upstream_video_failed，
+  // 官方模型 id 才是真实路由；把它排到第一位，别名只留作兜底。
+  const official = provider.models.find((model) => /^MiniMax-H3$/i.test(model));
+  const candidates = [...new Set([
+    ...(official ? [official] : []),
+    request.model,
+    ...provider.models.filter((model) => model !== request.model && /h3|hailuo|minimax|video/i.test(model)),
+  ])].slice(0, 4);
   const failures: string[] = [];
   for (const model of candidates) {
-    const resolution = /2k/i.test(model) ? '2K' : minimaxV2Resolution(request.resolution);
+    let resolution: string = /2k/i.test(model) ? '2K' : minimaxV2Resolution(request.resolution);
     const createTask = () => safeFetch(minimaxV2Endpoint(provider.baseUrl, 'video_generation'), {
       method: 'POST',
       headers: { authorization: `Bearer ${provider.apiKey}`, 'content-type': 'application/json', accept: 'application/json' },
@@ -235,10 +242,18 @@ export async function createMiniMaxV2Task(
       try {
         created = await createTask();
       } catch (error) {
-        // 中转偶发 502/503/504 时重试一次，避免把可恢复的上游抖动直接报成失败。
-        if (!/Remote request failed \((?:502|503|504)\)/i.test(error instanceof Error ? error.message : String(error))) throw error;
-        await new Promise((resolve) => setTimeout(resolve, 1_000));
-        created = await createTask();
+        const message = error instanceof Error ? error.message : String(error);
+        // 上游分组可能只开放单一分辨率；按它回复的要求改一次即可。
+        const required = /resolution[^;]{0,120}?\b(480P|768P|2K)\b/i.exec(message)?.[1]?.toUpperCase();
+        if (!required || required === resolution) {
+          // 中转偶发 502/503/504 时重试一次，避免把可恢复的上游抖动直接报成失败。
+          if (!/Remote request failed \((?:502|503|504)\)/i.test(message)) throw error;
+          await new Promise((resolve) => setTimeout(resolve, 1_000));
+          created = await createTask();
+        } else {
+          resolution = required;
+          created = await createTask();
+        }
       }
       const statusError = remoteStatusError(created);
       if (statusError) throw new Error(statusError);
