@@ -430,8 +430,10 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
     const storedSeqs = state.messageSeqs && typeof state.messageSeqs === 'object' && !Array.isArray(state.messageSeqs)
       ? state.messageSeqs as Record<string, unknown> : {};
     let seq = typeof storedSeqs[message.id] === 'number' && Number.isFinite(storedSeqs[message.id]) ? storedSeqs[message.id] as number : 0;
+    let seqDirty = false;
     async function nextSeq(): Promise<number> {
       seq = seq + 1;
+      seqDirty = true;
       const current = state.messageSeqs && typeof state.messageSeqs === 'object' && !Array.isArray(state.messageSeqs)
         ? state.messageSeqs as Record<string, unknown> : {};
       const kept = Object.entries(current).filter(([id]) => id !== message.id).slice(-7);
@@ -1713,7 +1715,7 @@ export function createChatbotHandler(dependencies: ChatbotHandlerDependencies): 
       if (!sentCount) throw error;
     } finally {
       // 同一 msg_id 的唤醒轮次必须接着上一轮继续编号，否则 QQ 会按 msg_seq 去重。
-      if (!message.isWake && state.messageSeqs !== undefined && dependencies.setState) {
+      if (!message.isWake && seqDirty && dependencies.setState) {
         try { await withTimeout(dependencies.setState(key, state), 5_000, 'Message sequence persist'); }
         catch { /* best effort */ }
       }
