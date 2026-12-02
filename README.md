@@ -1,18 +1,78 @@
 <div align="center">
+  <img src="./assets/branding/nonebotmaker-logo.svg" width="112" height="112" alt="NoneBotMaker" />
 
-# NoneBotMaker
+  <h1>NoneBotMaker</h1>
 
-面向 QQ、OneBot、Telegram、Slack、LINE、WhatsApp、Discord、Satori、KOOK、企业微信、Messenger、Instagram、Viber、VK、Zulip、Rocket.Chat、DoDo、Matrix、Revolt、Mastodon、Misskey、飞书、钉钉、Mattermost 与微信公众号的 Serverless 管理与 AI 聊天服务
+  <p><em>跨平台聊天机器人 Serverless 管理台与 AI 对话服务</em></p>
 
-[在线文档站](https://cfnbot.opkg.cn/) · [English](README.en.md) · [AGPL-3.0](LICENSE)
+  <p>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-3DA639" alt="License" /></a>
+    <img src="https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
+    <img src="https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white" alt="Cloudflare Workers" />
+    <img src="https://img.shields.io/badge/EdgeOne-ready-0052D9" alt="EdgeOne" />
+    <img src="https://img.shields.io/badge/ESA-ready-FF6A00" alt="阿里云 ESA" />
+  </p>
 
+  <p>
+    <a href="https://cfnbot.opkg.cn/">在线文档</a> ·
+    <a href="./README.en.md">English</a> ·
+    <a href="https://github.com/PIKACHUIM/NoneBotMaker">GitHub</a>
+  </p>
+
+  <p>
+    <a href="#项目简介">项目简介</a> ·
+    <a href="#功能一览">功能</a> ·
+    <a href="#支持的聊天平台">平台</a> ·
+    <a href="#工作流">工作流</a> ·
+    <a href="#快速开始">快速开始</a> ·
+    <a href="#配置项">配置</a> ·
+    <a href="#目录结构">目录</a> ·
+    <a href="#注意事项">注意事项</a> ·
+    <a href="#开源许可">许可</a>
+  </p>
 </div>
 
 ## 项目简介
 
-NoneBotMaker 使用 TypeScript、Hono 和 React，提供聊天机器人账号、群聊/私聊策略和 AI 对话管理。支持 Cloudflare Workers、EdgeOne 和阿里云 ESA；Cloudflare 还可使用 Durable Objects WebSocket Gateway。
+NoneBotMaker 是一个用 TypeScript 编写的聊天机器人控制面：在一个管理台里配置平台账号、群聊/私聊策略、AI 供应商与工具权限，然后把同一套服务部署到 Cloudflare Workers、EdgeOne 或阿里云 ESA。
 
-### 支持的聊天平台
+管理台按四组组织能力：
+
+- **运行平台**：平台账号、接入模式、群聊管理、会话管理、定时任务、命令管理、对话日志；
+- **接口管理**：模型接口、模型价格、费用策略；
+- **策略管理**：身份策略、对话策略、语音策略、记忆策略；
+- **能力管理**：可用技能、MCP（模型协议）、约束规则、调用工具、扩展插件。
+
+前端使用 React 与 Ant Design，服务端共用 Hono 应用；持久化交由各平台存储适配器（D1/KV、EdgeOne Blob/KV、ESA KV）完成。所有聊天记录、账号凭据与配置都保存在你部署的账号下。
+
+> 本项目是 Serverless 上的 TypeScript 服务，不是 Python NoneBot、Koishi 或 NapCat 的运行时。它通过各平台官方 Webhook/API 接入，不能直接加载任意 Python/Node 插件、driver/adapter 或本地 shell、文件系统工具。
+
+## 功能一览
+
+| 模块 | 能力 |
+| --- | --- |
+| **运行总览** | 服务状态、账号与会话概况、平台接入状态 |
+| **平台账号** | 20+ 平台的凭据与回调配置、协议参数、启停状态 |
+| **会话策略** | 群聊/私聊分别绑定模型、工具、人设、预算与上下文；白名单与预留模式 |
+| **AI 对话** | 兼容 OpenAI 的 API、流式响应、多轮工具调用、上下文与记忆 |
+| **人设与提示词** | 身份策略、对话策略、角色卡、系统规则、记忆与 Skills/Rules 分层组装 |
+| **工具与审批** | 消息、媒体、图片/视频生成、TTS、搜索等内置工具；MCP 工具受 allowlist 与 owner 审批控制，待审批调用可先改参数再批准 |
+| **运行管理** | 定时任务、计划唤醒、命令管理、对话日志、日志保留、素材与语音库 |
+| **成本控制** | 模型单价预置与费用策略；未登记单价的文本模型按默认 $3 输入 / $15 输出每百万 token 计费 |
+| **多平台存储** | Cloudflare D1/KV/DO、EdgeOne Blob/KV 与 ESA KV；缺少 binding 时明确报错 |
+
+<details>
+<summary><strong>对话运行时要点</strong>（点击展开）</summary>
+
+- 平台入口先把 Webhook 或长连接消息归一化为统一消息，再解析账号、群聊/私聊策略与权限。
+- 上下文按身份策略、系统规则、角色卡、记忆、Skills/Rules 分层装配，最后才调用模型。
+- 模型返回的工具调用会经过 allowlist、会话范围与 owner 审批；审批前可修改参数。
+- 消息通道默认使用 Durable Object，可在后台切换到 Queue；Cron 每分钟领取到期的消息与视频轮询任务作为保底。
+- 持久化必须由平台 binding 提供；缺失时直接报错，不用进程内状态冒充存储。
+
+</details>
+
+## 支持的聊天平台
 
 | 平台 | 接入方式 | 回调地址 | 说明 |
 | --- | --- | --- | --- |
@@ -48,13 +108,18 @@ NoneBotMaker 使用 TypeScript、Hono 和 React，提供聊天机器人账号、
   <img src="docs/index.png" alt="NoneBotMaker 管理台运行总览" width="100%">
 </div>
 
-### 兼容性边界
+## 工作流
 
-本项目是在 Serverless 环境中实现的 TypeScript 服务，不是 Python NoneBot、Koishi 或 NapCat 运行时。它通过各平台官方 Webhook/API 接入，不能直接加载任意 Python/Node 插件、driver/adapter 或本地 shell、文件系统工具。真实 QQ、OneBot、Telegram、Slack、LINE、WhatsApp、Discord、Satori、KOOK、企业微信、Messenger、Instagram、Viber、VK、Zulip、Rocket.Chat、DoDo、Matrix、Revolt、Mastodon、Misskey、飞书、钉钉、Mattermost 与微信公众号、AI、Brave、TTS 和媒体能力需要使用真实账号与服务联调。
+1. **部署与初始化**：准备存储资源与 `SYS_PASSWD`、`SYS_SECRET`，部署后访问 `/setup` 或执行迁移初始化 schema。
+2. **接口管理**：添加兼容 OpenAI 的供应商与模型，核对模型单价和费用策略。
+3. **平台账号**：在管理台填写各平台 AppID/AppSecret、Token 等凭据，并在平台后台设置回调地址。
+4. **会话策略**：为群聊或私聊填写外部 ID，选择模型、人设、工具、预算与上下文策略。
+5. **能力配置**（可选）：导入 Skills/Rules、注册 MCP、调整内置工具与审批方式。
+6. **联调与观察**：用真实测试账号发消息，检查对话日志、费用与定时任务；确认后再开放给正式群。
 
-## 快速部署
+## 快速开始
 
-选择平台开始部署：
+### 一键部署
 
 <div align="center">
 
@@ -70,50 +135,115 @@ NoneBotMaker 使用 TypeScript、Hono 和 React，提供聊天机器人账号、
 
 详细步骤见[快速部署指南](docs/guide/quick-start.md)。
 
-## 功能介绍
-
-- **管理台**：管理插件、QQ/OneBot/Telegram/Slack/LINE/WhatsApp/Discord/Satori/KOOK/企业微信/Messenger/Instagram/Viber/VK/Zulip/Rocket.Chat/DoDo/Matrix/Revolt/Mastodon/Misskey/飞书/钉钉/Mattermost/微信账号、会话策略、AI 供应商、模型价格、MCP、Skills/Rules 和记忆。
-- **AI 对话**：支持兼容 OpenAI 的 API、多轮工具调用、流式响应、会话上下文与角色卡。
-- **人设与提示词**：每个会话可单独设置人设，和身份策略、系统规则、角色卡、记忆及 Skills/Rules 分层组装。
-- **工具与审批**：提供联网搜索、消息和媒体工具；MCP 工具受 allowlist 与 owner 审批控制，待审批调用可先编辑参数再批准。
-- **运行管理**：支持会话模式、白名单、预算、上下文、日志、计划唤醒和素材管理。
-- **成本控制**：内置常用模型单价预置；未登记单价的文本模型按默认 $3 输入 / $15 输出每百万 token 计费。
-- **多平台存储**：适配 Cloudflare D1/KV/DO、EdgeOne Blob/KV 与 ESA KV。
-
-## 工作原理
-
-平台入口将请求交给共享 Hono 应用。各平台 Webhook 经各自的签名/令牌校验后归一化为统一消息，再解析账号和会话策略；聊天运行时读取权限、上下文与模型配置，调用 AI API 并执行获准的工具，最后通过对应平台的发送接口回复。持久化由各平台的存储适配器负责；缺少必要 binding 时会报错，不以进程内状态替代。
-
-## 开发部署
-
-需要 Node.js `>=20`。本地启动和检查：
+### 手动部署（Cloudflare）
 
 ```sh
 npm ci
-npm run dev
+npm run build
+npx wrangler d1 migrations apply <database-name> --remote --config wrangler.jsonc
+npx wrangler secret put SYS_PASSWD
+npx wrangler secret put SYS_SECRET
+npx wrangler deploy --config wrangler.jsonc
+```
+
+也可以先部署，再访问 `https://<worker-domain>/setup` 输入 `SYS_SECRET` 初始化。两种迁移路径不要同时手工执行 DDL。
+
+### 源码构建
+
+需要 Node.js `>=20`（文档站建议 22；VitePress 2 alpha 要求 `^20.19.0` 或 `>=22.12.0`）：
+
+```sh
+git clone https://github.com/PIKACHUIM/NoneBotMaker.git
+cd NoneBotMaker
+npm ci
+
+npm run dev            # 本地 API + Vite 管理台
 npm run typecheck
 npm test
 npm run build
+
+npm run build:worker   # Cloudflare dry-run
+npm run build:edgeone  # EdgeOne 函数包
+npm run build:esa      # 阿里云 ESA 函数包
 ```
 
-平台构建：
+`npm run dev` 同时启动 `127.0.0.1:8787` 的 Hono API 与 `5173` 的 Vite 管理台，`/api` 自动代理。本地 Node 入口读取进程环境变量，不会自动加载 `.dev.vars`，也不创建 D1/KV。
 
-```sh
-npm run build:worker
-npm run build:edgeone
-npm run build:esa
+文档站：`npm run docs:dev` 本地预览，`npm run docs:build` 输出到 `docs/.vitepress/dist/`；`docs/` 变更推送到 `main` 后由 GitHub Actions 发布到[在线文档站](https://cfnbot.opkg.cn/)。
+
+### 首次部署建议
+
+1. 用 `node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"` 生成独立密钥，`SYS_PASSWD` 与 `SYS_SECRET` 不要复用。
+2. 先确认 `/api/health` 与 `/api/setup/status` 正常，再配置平台回调。
+3. 用测试群/测试账号完成一次真实收发，确认签名校验、媒体与工具审批符合预期。
+4. 需要计费保护时，同时设置模型费用策略与 Durable Objects 消费上限。
+
+## 配置项
+
+| 变量 | 说明 |
+| --- | --- |
+| `SYS_PASSWD` | 管理台登录密码，通过平台 Secret 设置 |
+| `SYS_SECRET` | session 签名、敏感凭据加密与受保护维护接口；必须是独立高熵值 |
+| `API_METHOD` | `webhook`（默认）或 `websocket`；WebSocket Gateway 仅 Cloudflare 支持 |
+| `LOG_RECORD` | 是否记录对话日志，默认关闭 |
+| `PORT` | 本地 Node 入口监听端口，默认 `8787` |
+
+| 运行平台 | 持久化 binding | 入口 |
+| --- | --- | --- |
+| Cloudflare Workers | `DB`（D1）、`KV`、Durable Objects | `src/platform/cloudflare/worker.ts` |
+| EdgeOne | `EDGEONE_BLOB` 或 `EDGEONE_KV`（可再提供 `KV`） | `dist/edge-functions/api/[[default]].js` |
+| 阿里云 ESA | `ESA_KV` 或 `KV` | `dist/edge-routine/index.js` |
+
+平台 AppID/AppSecret、Token 与 AI Provider Key 在管理台内配置，不要写进公开的环境变量模板或部署命令。
+
+## 目录结构
+
+```text
+src/
+├─ client/             React 管理台、国际化、主题与样式
+├─ server/
+│  ├─ app.ts           共享 Hono 应用与路由挂载
+│  ├─ protocols/       各平台 Webhook / 长连接适配
+│  ├─ routes/          管理接口、安装初始化、日志、预算与计划任务
+│  ├─ plugins/chatbot/ 对话运行时、工具、审批、媒体与知识
+│  ├─ storage/         D1/KV/Blob 存储适配与日志保留
+│  ├─ automation/      自动化扩展与计划唤醒
+│  └─ local.ts         本地 Node 入口
+├─ platform/
+│  ├─ cloudflare/      Worker 入口、Queue 与 Durable Objects
+│  ├─ edgeone/         EdgeOne 入口
+│  └─ esa/             ESA 入口
+└─ shared/             跨端类型、命令、模型价格与调度工具
+migrations/            D1 schema 迁移
+docs/                  VitePress 文档站与需求/设计文档
+assets/branding/       品牌图标（SVG）
+public/                favicon
+edge-functions/        EdgeOne 函数入口
+edge-routine/          ESA 函数入口
 ```
 
-`build:worker` 只运行 dry-run。EdgeOne 与 ESA 使用 Webhook，不支持 WebSocket Gateway。本地 Node 入口不会自动创建 D1/KV；持久化功能需在配置了存储 binding 的环境验证。
+## 注意事项
 
-本地预览文档站：`npm run docs:dev`；构建：`npm run docs:build`。源文件位于 `docs/`，推送到 `main` 后由 GitHub Actions 自动发布到[在线文档站](https://cfnbot.opkg.cn/)。
+<details>
+<summary>点击展开</summary>
+
+- **Secret 安全**：`SYS_SECRET` 同时用于 session、凭据加密与维护接口，泄露等同于接管部署；不要写入 `vars`、源码或命令历史。
+- **Durable Objects 计费**：出站 WebSocket 不能休眠，单个常驻实例按 730 小时/月约为 336,000 GB-s。付费计划包含 400,000 GB-s，建议把 DO 消费上限设为 350,000 GB-s；`API_METHOD=webhook` 只在处理消息时短暂计费。
+- **平台差异**：EdgeOne 与 ESA 仅支持 Webhook；Discord、Satori、KOOK、DoDo、Matrix、Revolt、Mastodon 与 Misskey 的长连接只在 Cloudflare 可用。
+- **本地限制**：本地 Node 入口不能替代真实平台运行时，没有 D1/KV binding 时持久化功能不可用。
+- **回调校验**：平台回调必须保留签名请求头与原始请求体；改动代理或网关时先验证签名。
+- **数据与迁移**：生产环境不要手工删表重建；升级前备份 D1/KV，按 `migrations/` 顺序应用。
+- **不保证开箱即用**：平台权限、模型能力与媒体支持差异很大，请用真实账号联调后再对外开放。
+
+</details>
 
 ## 参考项目
 
 - [NoneBot2](https://github.com/nonebot/nonebot2)、[Koishi](https://koishi.chat/)、[NapCat](https://github.com/NapNeko/NapCatQQ)：事件、matcher、session 与多平台适配概念的参考；本项目不运行其运行时或插件。
+- [Hono](https://hono.dev/)、[React](https://react.dev/)、[Ant Design](https://ant.design/)：服务端路由、管理台与组件库。
 - [VitePress](https://vitepress.dev/)：项目文档站生成器。
 - [Cloudflare Workers](https://developers.cloudflare.com/workers/)、[EdgeOne](https://edgeone.ai/document)、[阿里云 ESA](https://help.aliyun.com/product/58613.html)：平台运行与存储文档。
 
 ## 开源许可
 
-本项目采用 [GNU Affero General Public License v3.0](LICENSE)（AGPL-3.0）。
+本项目采用 [GNU Affero General Public License v3.0](LICENSE)（AGPL-3.0）。你可以自由使用、修改和再分发，但必须保留原始版权与许可声明，并以相同许可证提供修改后的源代码。
